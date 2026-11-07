@@ -100,7 +100,7 @@ export function createApp({ manager, apiToken }) {
       const body = req.body.body || req.body.text || req.body.mensagem;
       if (!number || !body) return res.status(400).json({ ok: false, error: "number e body são obrigatórios." });
       const result = await manager.sendText(session, number, body);
-      res.json(result);
+      res.status(result.pending ? 202 : result.ok ? 200 : 422).json(result);
     } catch (error) {
       res.status(500).json({ ok: false, error: errorMessage(error) });
     }
@@ -130,7 +130,7 @@ export function createApp({ manager, apiToken }) {
       const fileName = req.body.fileName || req.body.filename || "";
       if (!number || !mediaUrl) return res.status(400).json({ ok: false, error: "number e mediaUrl são obrigatórios." });
       const result = await manager.sendMedia(session, number, mediaUrl, caption, kind, fileName);
-      res.json(result);
+      res.status(result.pending ? 202 : result.ok ? 200 : 422).json(result);
     } catch (error) {
       res.status(500).json({ ok: false, error: errorMessage(error) });
     }
@@ -175,7 +175,7 @@ export function createApp({ manager, apiToken }) {
       const mediaUrl = req.body.mediaUrl || req.body.url || req.body.media;
       if (!number || !mediaUrl) return res.status(400).json({ ok: false, error: "number e mediaUrl são obrigatórios." });
       const result = await manager.sendMedia(session, number, mediaUrl, "", "audio");
-      res.json(result);
+      res.status(result.pending ? 202 : result.ok ? 200 : 422).json(result);
     } catch (error) {
       res.status(500).json({ ok: false, error: errorMessage(error) });
     }

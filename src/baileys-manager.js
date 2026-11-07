@@ -16,6 +16,7 @@ import {
 import { normalizeBrazilPhone, resolveSessionName, toJid } from "./utils.js";
 import { downloadBuffer } from "./media-download.js";
 import { pixPaymentParameters } from './pix-payment.js';
+import { sendWithConfirmation } from './send-confirmation.js';
 export { downloadBuffer } from "./media-download.js";
 
 const logger = pino({ level: process.env.LOG_LEVEL || "silent" });
@@ -243,9 +244,9 @@ export class BaileysSessionManager {
     const session = this.getOrCreateState(sessionName);
     const jid = await this.resolveJid(socket, number);
     await simularDigitacao(socket, jid, String(body || ""));
-    const response = await socket.sendMessage(jid, { text: String(body || "") });
-    rememberMessage(session, response?.key?.id, response?.message);
-    return { ok: true, response, messageId: response?.key?.id || "" };
+    const result = await sendWithConfirmation(socket, jid, { text: String(body || "") },
+      response => rememberMessage(session, response?.key?.id, response?.message));
+    return result;
   }
 
   async sendPixPayment(sessionName, number, payload) {
@@ -291,7 +292,7 @@ export class BaileysSessionManager {
     if (node.attrs?.error)
       throw new Error(`O WhatsApp recusou a cobrança Pix (código ${node.attrs.error}).`);
     // Confirmação de transporte; não representa pagamento nem exibição no celular.
-    return { ok: true, messageId: message.key.id, referenceId, accepted: true };
+    return { ok: true, messageId: message.key.id, referenceId, accepted: true, confirmed: true };
   }
 
   // Publica um Status (story) do WhatsApp. Tipo:
@@ -438,9 +439,9 @@ export class BaileysSessionManager {
       if (thumb) payload.jpegThumbnail = thumb;
     }
     await simularDigitacao(socket, jid, caption || "");
-    const response = await socket.sendMessage(jid, payload);
-    rememberMessage(session, response?.key?.id, response?.message);
-    return { ok: true, response, messageId: response?.key?.id || "" };
+    const result = await sendWithConfirmation(socket, jid, payload,
+      response => rememberMessage(session, response?.key?.id, response?.message));
+    return result;
   }
 
   // Confirma que o número tem WhatsApp e devolve o JID canônico retornado pelo

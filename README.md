@@ -2,6 +2,12 @@
 
 Conecta o WhatsApp ao Gestor para enviar mensagens e gerenciar a conta pelo sistema.
 
+Na hospedagem Hostinger, as sessões ficam em `.sendwpp/sessions/` na raiz do
+site, fora de `hbuilds` e `public_html`. No primeiro início, a API recupera
+as sessões vinculadas das versões anteriores, incluindo pareamentos por QR,
+sem apagar os originais ou substituir sessões já persistidas. Um
+`SESSIONS_DIR` absoluto fora de `hbuilds` continua sendo respeitado.
+
 - Conexão por QR Code ou código de vinculação.
 - Envio de textos, imagens, vídeos, áudios e documentos.
 - Mensagem de cobrança com botão para copiar o código Pix pelo Baileys.
@@ -9,6 +15,18 @@ Conecta o WhatsApp ao Gestor para enviar mensagens e gerenciar a conta pelo sist
 - Verificação de números que possuem WhatsApp.
 - Acompanhamento da conexão e troca da conta vinculada.
 - Rejeição automática de chamadas, quando ativada.
+
+## Confirmação dos envios
+
+Textos, mídias e áudios aguardam o ACK do WhatsApp antes de devolver
+`confirmed: true` e HTTP 200. Um ID gerado localmente não confirma o envio.
+Se o ACK não chegar em até 20 segundos após iniciar a tentativa, a API devolve
+HTTP 202 com `pending: true` e `confirmed: false`. A mensagem pode ainda ser
+enviada; esse resultado não deve provocar reenvio automático.
+
+Essa confirmação é de transporte: não significa entrega no celular, leitura
+ou pagamento confirmado. Atualize a API junto com o painel para habilitar a
+verificação. Não é necessário alterar o banco de dados.
 
 ## Cobrança Pix
 

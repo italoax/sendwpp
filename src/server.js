@@ -1,7 +1,7 @@
 import "./runtime-resources.js";
-import path from "node:path";
 import { createApp } from "./app.js";
 import { BaileysSessionManager } from "./baileys-manager.js";
+import { sessionStorageDirectory } from './session-storage.js';
 
 // Silencia o ruido da libsignal-node (dep interna do Baileys). Ela usa
 // console.log direto — nao passa pelo pino do Baileys — e cospe o dump inteiro
@@ -22,7 +22,7 @@ console.log = (...args) => {
 
 const port = Number(process.env.PORT || 3001);
 const manager = new BaileysSessionManager({
-  sessionsDir: path.resolve(process.cwd(), process.env.SESSIONS_DIR || "sessions"),
+  sessionsDir: sessionStorageDirectory(process.env.SESSIONS_DIR || 'sessions'),
   defaultCountry: process.env.WA_DEFAULT_COUNTRY || "55",
   defaultSession: process.env.SESSION_NAME || process.env.WA_SESSION_NAME_DEFAULT || "default",
 });
