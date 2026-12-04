@@ -77,7 +77,57 @@ export class BaileysSessionManager {
     this.sessionsDir = options.sessionsDir || path.resolve(process.cwd(), "sessions");
     this.defaultCountry = options.defaultCountry || "55";
     this.defaultSession = options.defaultSession || "default";
+    this.deliveryWebhookUrl = String(options.deliveryWebhookUrl || "").trim();
+    this.deliveryWebhookToken = String(options.deliveryWebhookToken || "").trim();
     this.sessions = new Map();
+  }
+
+  async forwardDeliveryUpdates(session, updates) {
+    if (!this.deliveryWebhookUrl || !this.deliveryWebhookToken) return;
+    const events = (updates || [])
+      .filter((event) =>
+        event?.key?.fromMe === true &&
+        event.key.id &&
+        [2, 3, 4, 5].includes(Number(event.update?.status)),
+      )
+      .map((event) => ({
+        key: { id: String(event.key.id), fromMe: true },
+        update: { status: Number(event.update.status) },
+      }));
+    if (!events.length) return;
+
+    for (let offset = 0; offset < events.length; offset += 100) {
+      const batch = events.slice(offset, offset + 100);
+      let delivered = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const response = await fetch(this.deliveryWebhookUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${this.deliveryWebhookToken}`,
+            },
+            body: JSON.stringify({ session: session.name, events: batch }),
+            signal: AbortSignal.timeout(5000),
+          });
+          const result = await response.json().catch(() => null);
+          if (!response.ok || result?.ok !== true || result.processed < batch.length)
+            throw new Error(`Confirmação rejeitada (HTTP ${response.status})`);
+          delivered = true;
+          break;
+        } catch (error) {
+          if (attempt === 2) {
+            logger.warn(
+              { session: session.name, error: error?.message || String(error) },
+              "Falha ao encaminhar confirmação de entrega ao Gestor",
+            );
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
+        }
+      }
+      if (!delivered) continue;
+    }
   }
 
   // Reconecta no boot todas as sessões que já têm credenciais salvas em disco,
@@ -662,6 +712,10 @@ export class BaileysSessionManager {
       for (const m of messages || []) {
         if (m?.key?.id && m.message) rememberMessage(session, m.key.id, m.message);
       }
+    });
+    socket.ev.on("messages.update", (updates) => {
+      if (session.socket !== socket) return;
+      void this.forwardDeliveryUpdates(session, updates);
     });
 
     // Recusa chamadas de voz/vídeo enquanto bloqueio_chamadas estiver ativo.

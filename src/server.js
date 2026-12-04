@@ -21,15 +21,18 @@ console.log = (...args) => {
 };
 
 const port = Number(process.env.PORT || 3001);
+const apiToken = process.env.API_TOKEN || process.env.WA_SESSION_API_TOKEN || "";
 const manager = new BaileysSessionManager({
   sessionsDir: sessionStorageDirectory(process.env.SESSIONS_DIR || 'sessions'),
   defaultCountry: process.env.WA_DEFAULT_COUNTRY || "55",
   defaultSession: process.env.SESSION_NAME || process.env.WA_SESSION_NAME_DEFAULT || "default",
+  deliveryWebhookUrl: process.env.DELIVERY_WEBHOOK_URL || "",
+  deliveryWebhookToken: apiToken,
 });
 
 const app = createApp({
   manager,
-  apiToken: process.env.API_TOKEN || process.env.WA_SESSION_API_TOKEN || "",
+  apiToken,
 });
 
 app.listen(port, () => {
