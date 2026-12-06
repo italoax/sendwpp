@@ -11,6 +11,17 @@ function registeredSession(directory) {
   }
 }
 
+function countRegisteredSessions(directory) {
+  try {
+    return fs.readdirSync(directory, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .filter((entry) => registeredSession(path.join(directory, entry.name)))
+      .length;
+  } catch {
+    return 0;
+  }
+}
+
 function copyPrivateDirectory(source, destination) {
   fs.mkdirSync(destination, { recursive: true, mode: 0o700 });
   for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
@@ -69,8 +80,9 @@ export function sessionStorageDirectory(configured = 'sessions') {
   const relative = path.isAbsolute(configured) ? 'sessions' : configured;
   const sources = [path.resolve(root, configured), ...versions.map(version => path.resolve(version, relative))];
   const recovered = recoverSessions(destination, sources);
-  console.log(`Armazenamento persistente do WhatsApp pronto; sessões recuperadas: ${recovered}.`);
-  if (!recovered && fs.readdirSync(destination).length === 0) {
+  const available = countRegisteredSessions(destination);
+  console.log(`Armazenamento persistente do WhatsApp pronto; sessões vinculadas na persistência: ${available}; recuperadas de versões antigas: ${recovered}.`);
+  if (!available) {
     console.log('Diagnóstico do armazenamento de sessões:', JSON.stringify({
       root, configured, versions: versions.length,
       sources: sources.map(directory => ({ directory, exists: fs.existsSync(directory),

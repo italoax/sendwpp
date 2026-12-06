@@ -3,22 +3,28 @@ import { createApp } from "./app.js";
 import { BaileysSessionManager } from "./baileys-manager.js";
 import { sessionStorageDirectory } from './session-storage.js';
 
-// Silencia o ruido da libsignal-node (dep interna do Baileys). Ela usa
-// console.log direto — nao passa pelo pino do Baileys — e cospe o dump inteiro
-// do estado criptografico da sessao Signal em cada rotacao de chave / novo
-// device do contato. E housekeeping normal do protocolo E2E, nao erro.
-// Filtramos apenas as linhas obvias; qualquer outro log continua passando.
-const RUIDO_LIBSIGNAL = [
+// A libsignal escreve o estado criptogrÃ¡fico das sessÃµes diretamente em
+// console.info/warn. Esses objetos incluem chaves privadas e nÃ£o podem ir para
+// os logs da hospedagem. Suprime somente as mensagens que carregam esse estado.
+const LOGS_PRIVADOS_LIBSIGNAL = [
   /^Closing session:/,
+  /^Opening session:/,
+  /^Session already closed(?:\s|$)/,
+  /^Removing old closed session:/,
   /^Closing open session in favor of incoming prekey bundle/,
   /^Deleting session closed at/,
   /^Deleting old closed session/,
 ];
-const consoleLogOriginal = console.log.bind(console);
-console.log = (...args) => {
-  if (typeof args[0] === "string" && RUIDO_LIBSIGNAL.some((re) => re.test(args[0]))) return;
-  consoleLogOriginal(...args);
-};
+for (const method of ["log", "info", "warn"]) {
+  const original = console[method].bind(console);
+  console[method] = (...args) => {
+    if (
+      typeof args[0] === "string" &&
+      LOGS_PRIVADOS_LIBSIGNAL.some((pattern) => pattern.test(args[0]))
+    ) return;
+    original(...args);
+  };
+}
 
 const port = Number(process.env.PORT || 3001);
 const apiToken = process.env.API_TOKEN || process.env.WA_SESSION_API_TOKEN || "";
