@@ -671,19 +671,23 @@ export class BaileysSessionManager {
     const session = this.getOrCreateState(sessionName);
     if (session.socket && session.status === "conectado") return session.socket;
 
+    // A hospedagem encerra o processo ocioso e o primeiro envio é o que o
+    // acorda: nesse momento a sessão salva em disco pode nem ter começado a
+    // conectar. Inicia a reconexão aqui em vez de recusar o envio.
+    const credenciais = path.join(this.sessionsDir, session.name, "creds.json");
+    if (!session.socket && !session.starting && !session.reconnectTimer && fs.existsSync(credenciais))
+      this.start(session.name).catch(() => {});
+
     // Estados transientes (reconectando/iniciando/pairing-em-andamento): espera
-    // até 10s a sessao estabilizar antes de jogar erro. Resolve o cenario classico
-    // de "primeiro envio apos reconexao" — o socket ja existe, mas ainda nao
-    // terminou o handshake. Sem essa espera, o cron/disparo manual perde a
-    // primeira mensagem do lote toda vez que ha uma reconexao recente.
+    // a sessao estabilizar antes de jogar erro. Cobre tanto o "primeiro envio
+    // apos reconexao" quanto o boot a frio, que inclui buscar a versao do
+    // WhatsApp Web e refazer o handshake.
     const podeEstabilizar = (s) => s === "reconectando" || s === "iniciando" || s === "pairing";
-    if (session.socket && podeEstabilizar(session.status)) {
-      const inicio = Date.now();
-      while (Date.now() - inicio < 10_000) {
-        await new Promise((r) => setTimeout(r, 500));
-        if (session.socket && session.status === "conectado") return session.socket;
-        if (!session.socket || session.status === "desconectado" || session.status === "erro") break;
-      }
+    const inicio = Date.now();
+    while (Date.now() - inicio < 25_000 && (session.starting || session.reconnectTimer || podeEstabilizar(session.status))) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (session.socket && session.status === "conectado") return session.socket;
+      if (session.status === "desconectado" || session.status === "erro" || session.status === "qr") break;
     }
     throw new Error("WhatsApp não conectado. Gere o QR Code, leia no celular e tente novamente.");
   }
