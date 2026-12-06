@@ -10,6 +10,7 @@ import {
   generateWAMessageFromContent,
   generateMessageIDV2,
   makeWASocket,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
@@ -30,6 +31,29 @@ const DISCONNECT_REASON_NAMES = Object.fromEntries(
 function nomeMotivoDesconexao(statusCode) {
   return DISCONNECT_REASON_NAMES[statusCode]
     || (statusCode === 405 ? "connectionFailure" : "desconhecido");
+}
+
+async function fetchWhatsappVersion() {
+  const webVersion = await fetchLatestWaWebVersion();
+  if (webVersion.isLatest) {
+    logger.info({ version: webVersion.version, source: "whatsapp-web" }, "Versao do WhatsApp Web selecionada");
+    return webVersion.version;
+  }
+
+  // Mantem o endpoint atual do Baileys como fallback se o WhatsApp bloquear
+  // ou estiver indisponivel durante o boot.
+  const baileysVersion = await fetchLatestBaileysVersion();
+  const selected = baileysVersion.isLatest ? baileysVersion : webVersion;
+  logger.warn(
+    {
+      version: selected.version,
+      source: baileysVersion.isLatest ? "baileys-master-fallback" : "bundled-fallback",
+      whatsappWebError: webVersion.error?.message || String(webVersion.error || ""),
+      baileysVersionError: baileysVersion.error?.message || String(baileysVersion.error || ""),
+    },
+    "Nao foi possivel consultar a versao ao vivo do WhatsApp Web",
+  );
+  return selected.version;
 }
 
 // Rejeita chamada usando a API nativa do Baileys quando disponivel; caso a
@@ -669,7 +693,7 @@ export class BaileysSessionManager {
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     const sessionDir = path.join(this.sessionsDir, session.name);
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await fetchWhatsappVersion();
     if (session.connectionGeneration !== generation) return null;
 
     const socket = makeWASocket({
