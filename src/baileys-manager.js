@@ -157,49 +157,42 @@ const MAX_NUMBERS_PER_CHECK = 100;
 export const SHUTTING_DOWN_MESSAGE = "Serviço do WhatsApp reiniciando. Tente novamente em instantes.";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Formatos da mensagem com o botão "Copiar código Pix". O WhatsApp às vezes
-// deixa de mostrar um formato em alguns aparelhos (o celular confirma a
-// entrega, mas não exibe nada); o teste manda todos para ver qual aparece.
+// Formatos da mensagem com o botão "Copiar código Pix". Alguns celulares
+// confirmam a entrega (✓✓) mas não mostram nada; o teste manda os dois para
+// ver qual aparece. A mensagem é a mesma: muda só o nó <biz> que vai junto.
 export const PIX_BUTTON_FORMATS = {
   atual: 'formato A (atual)',
-  cabecalho: 'formato B (com cabeçalho)',
-  visualizacao: 'formato C (envelope de visualização)',
+  whatsappWeb: 'formato B (igual ao WhatsApp Web)',
 };
 
-const PIX_BIZ_NODE = {
-  tag: 'biz', attrs: {},
-  content: [{
-    tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
-    content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
-  }],
-};
+// O nome do fluxo no <biz> diz a quem recebe que tipo de botão esperar. O
+// WhatsApp Web usa o nome do primeiro botão ("cta_copy"); "mixed" é o nome
+// genérico, que o Baileys 7.2 diz servir só para botões que o Web não conhece.
+// Quem recebe descarta botões cujo nome não confere.
+export function pixBizNode(format) {
+  const flow = { atual: { v: '9', name: 'mixed' }, whatsappWeb: { name: 'cta_copy' } }[format];
+  if (!flow) throw new HttpError(400, 'Formato de botão Pix desconhecido.');
+  return {
+    tag: 'biz', attrs: {},
+    content: [{
+      tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
+      content: [{ tag: 'native_flow', attrs: flow }],
+    }],
+  };
+}
 
-export function pixButtonContent(format, body, parameters) {
-  const nativeFlowMessage = {
-    // Copia o BR Code completo com valor, sem um resumo de pedido.
-    buttons: [{ name: 'cta_copy', buttonParamsJson: JSON.stringify(parameters) }],
-    messageParamsJson: '{}',
-    messageVersion: 1,
-  };
-  if (format === 'atual')
-    return { interactiveMessage: { body: { text: body }, nativeFlowMessage } };
-  const interactiveMessage = {
-    header: { title: '', subtitle: '', hasMediaAttachment: false },
-    body: { text: body },
-    footer: { text: 'Toque no botão para copiar o código Pix' },
-    nativeFlowMessage,
-  };
-  if (format === 'cabecalho') return { interactiveMessage };
-  if (format === 'visualizacao')
-    return {
-      viewOnceMessage: {
-        message: {
-          messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
-          interactiveMessage,
-        },
+export function pixButtonContent(body, parameters) {
+  return {
+    interactiveMessage: {
+      body: { text: body },
+      nativeFlowMessage: {
+        // Copia o BR Code completo com valor, sem um resumo de pedido.
+        buttons: [{ name: 'cta_copy', buttonParamsJson: JSON.stringify(parameters) }],
+        messageParamsJson: '{}',
+        messageVersion: 1,
       },
-    };
-  throw new HttpError(400, 'Formato de botão Pix desconhecido.');
+    },
+  };
 }
 
 export class BaileysSessionManager {
@@ -528,7 +521,8 @@ export class BaileysSessionManager {
   // Envia a cobrança com o botão "Copiar código Pix" num dos formatos de
   // PIX_BUTTON_FORMATS e devolve o id quando o servidor do WhatsApp confirma.
   async relayPixButton(socket, session, jid, body, parameters, format) {
-    const content = pixButtonContent(format, body, parameters);
+    const bizNode = pixBizNode(format);
+    const content = pixButtonContent(body, parameters);
     const message = generateWAMessageFromContent(jid, content,
       { userJid: socket.user.id, messageId: generateMessageIDV2(socket.user.id) });
     // Salva antes de enviar para atender pedidos de reenvio do destinatário.
@@ -537,7 +531,7 @@ export class BaileysSessionManager {
       .then(node => ({ node }), error => ({ error }));
     await socket.relayMessage(jid, message.message, {
       messageId: message.key.id,
-      additionalNodes: [PIX_BIZ_NODE],
+      additionalNodes: [bizNode],
     });
     const { node, error } = await confirmation;
     if (error || node?.tag !== 'ack' || node.attrs?.class !== 'message')

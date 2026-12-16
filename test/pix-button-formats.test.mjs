@@ -30,50 +30,43 @@ function fixture() {
 }
 
 const decode = message => proto.Message.decode(proto.Message.encode(message).finish());
-const interactiveOf = message => message.interactiveMessage || message.viewOnceMessage.message.interactiveMessage;
+const flowOf = ([, , options]) => options.additionalNodes[0].content[0].content[0].attrs;
 
-test('o teste manda a cobrança nos três formatos, com o mesmo código Pix', async () => {
+test('o teste manda a mesma cobrança nos dois formatos, mudando só o nome do fluxo', async () => {
   const { manager, relays, sessionsDir } = fixture();
   const result = await manager.sendPixFormatTest('test', '11988888888', payment);
   assert.equal(result.ok, true);
   assert.deepEqual(result.results.map(item => item.format), Object.keys(PIX_BUTTON_FORMATS));
   assert.ok(result.results.every(item => item.ok && item.messageId));
-  assert.equal(relays.length, 3);
-  const [a, b, c] = relays.map(([, message]) => decode(message));
-  assert.equal(a.interactiveMessage.header, null);
-  assert.equal(b.interactiveMessage.header.hasMediaAttachment, false);
-  assert.match(b.interactiveMessage.footer.text, /copiar/);
-  assert.equal(c.viewOnceMessage.message.messageContextInfo.deviceListMetadataVersion, 2);
-  const codes = [a, b, c].map(m => JSON.parse(interactiveOf(m).nativeFlowMessage.buttons[0].buttonParamsJson).copy_code);
-  assert.equal(new Set(codes).size, 1, 'o mesmo código nos três formatos');
-  [a, b, c].forEach((m, i) => {
-    assert.match(interactiveOf(m).body.text, new RegExp(`^\\*Teste formato ${'ABC'[i]}`));
-    assert.match(interactiveOf(m).body.text, /Mensalidade$/);
-  });
-  for (const [, , options] of relays)
-    assert.equal(options.additionalNodes[0].content[0].content[0].attrs.name, 'mixed');
+  assert.equal(relays.length, 2);
+  assert.deepEqual(flowOf(relays[0]), { v: '9', name: 'mixed' });
+  assert.deepEqual(flowOf(relays[1]), { name: 'cta_copy' });
+  const [a, b] = relays.map(([, message]) => decode(message).interactiveMessage);
+  const codes = [a, b].map(m => JSON.parse(m.nativeFlowMessage.buttons[0].buttonParamsJson).copy_code);
+  assert.equal(codes[0], codes[1], 'o mesmo código nos dois formatos');
+  assert.match(a.body.text, /^\*Teste formato A/);
+  assert.match(b.body.text, /^\*Teste formato B/);
+  assert.match(b.body.text, /Mensalidade$/);
   // Não agenda a reserva em texto nem mexe na lista.
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(manager.pixFallbacks.size, 0);
   assert.equal(existsSync(join(sessionsDir, 'test', 'pix-texto.json')), false);
 });
 
-test('um formato recusado não impede os outros', async () => {
+test('um formato recusado não impede o outro', async () => {
   const { manager, session } = fixture();
   let call = 0;
   session.socket.waitForMessage = async () =>
-    (++call === 2 ? { tag: 'ack', attrs: { class: 'message', error: '479' } } : { tag: 'ack', attrs: { class: 'message' } });
+    (++call === 1 ? { tag: 'ack', attrs: { class: 'message', error: '479' } } : { tag: 'ack', attrs: { class: 'message' } });
   const result = await manager.sendPixFormatTest('test', '11988888888', payment);
-  assert.deepEqual(result.results.map(item => item.ok), [true, false, true]);
-  assert.match(result.results[1].error, /479/);
+  assert.deepEqual(result.results.map(item => item.ok), [false, true]);
+  assert.match(result.results[0].error, /479/);
 });
 
 test('a cobrança normal continua no formato atual', async () => {
   const { manager, relays } = fixture();
   await manager.sendPixPayment('test', '11988888888', payment);
-  const message = decode(relays[0][1]);
-  assert.equal(message.interactiveMessage.header, null);
-  assert.equal(message.viewOnceMessage, null);
+  assert.deepEqual(flowOf(relays[0]), { v: '9', name: 'mixed' });
   manager.shutdown?.();
 });
 
@@ -94,5 +87,5 @@ test('rota do teste exige token e número', async t => {
   assert.equal(relays.length, 0);
   const response = await request(payload);
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).results.length, 3);
+  assert.equal((await response.json()).results.length, 2);
 });

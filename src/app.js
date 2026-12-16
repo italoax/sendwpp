@@ -146,7 +146,7 @@ export function createApp({ manager, apiToken }) {
     }));
   }));
 
-  // Teste do botão Pix: manda a mesma cobrança nos três formatos de botão.
+  // Teste do botão Pix: manda a mesma cobrança em cada formato de botão.
   app.post("/api/messages/send/pix-test", route(async (req, res) => {
     const number = field(req.body, FIELDS.number);
     if (!number) return badRequest(res, "Informe number.");
