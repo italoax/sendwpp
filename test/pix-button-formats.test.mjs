@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, existsSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { proto } from '@whiskeysockets/baileys';
@@ -15,7 +15,7 @@ const payment = {
 
 function fixture() {
   const sessionsDir = mkdtempSync(join(tmpdir(), 'sendwpp-pix-test-'));
-  const manager = new BaileysSessionManager({ pixFallbackDelayMs: 20, pixTestPauseMs: 0, sendGapMs: [0, 0], sessionsDir });
+  const manager = new BaileysSessionManager({ pixTestPauseMs: 0, sendGapMs: [0, 0], sessionsDir });
   const session = manager.getOrCreateState('test');
   const relays = [];
   session.status = 'conectado';
@@ -34,7 +34,7 @@ const bizOf = ([, , options]) => options.additionalNodes[0];
 const flowOf = relay => bizOf(relay).content[0].content[0].attrs;
 
 test('o teste manda a mensagem de botões em cada variação da marcação', async () => {
-  const { manager, relays, sessionsDir } = fixture();
+  const { manager, relays } = fixture();
   const result = await manager.sendPixFormatTest('test', '11988888888', payment);
   assert.equal(result.ok, true);
   assert.deepEqual(result.results.map(item => item.format), PIX_TEST_FORMATS);
@@ -59,10 +59,6 @@ test('o teste manda a mensagem de botões em cada variação da marcação', asy
     assert.match(m.contentText, new RegExp(`^\\*Teste formato ${'DEFG'[i]}[\\s\\S]*Mensalidade$`));
   });
   for (const relay of relays) assert.deepEqual(flowOf(relay), { v: '9', name: 'mixed' });
-  // Não agenda a reserva em texto nem mexe na lista.
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(manager.pixFallbacks.size, 0);
-  assert.equal(existsSync(join(sessionsDir, 'test', 'pix-texto.json')), false);
 });
 
 test('um formato recusado não impede os outros', async () => {

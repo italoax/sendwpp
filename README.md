@@ -65,8 +65,7 @@ npm test         # node --test  (todos os arquivos em test/)
 | `SESSION_NAME` / `WA_SESSION_NAME_DEFAULT` | `default` | Sessão usada quando a requisição não informa uma. |
 | `WA_DEFAULT_COUNTRY` | `55` | DDI usado quando o número vem sem ele. |
 | `DELIVERY_WEBHOOK_URL` | — | Endereço do gestor que recebe os avisos de entrega (`/webhook/whatsapp/delivery`). Vazio desliga o repasse. |
-| `PIX_BUTTON_FORMAT` | `botoesSimples` | Formato do botão Pix: `botoesSimples` (padrão), `botoesSoQualidade`, `botoesSemQualidade`, `botoesHospedado`, `hospedado` ou `atual`. Ver [6.3](#63-cobrança-pix-e-reserva-em-texto). |
-| `PIX_FALLBACK_DELAY_MS` | `300000` (5 min) | Tempo de espera pela entrega do botão Pix antes de reenviar em texto. `0` desliga a reserva. |
+| `PIX_BUTTON_FORMAT` | `botoesSimples` | Formato do botão Pix: `botoesSimples` (padrão), `botoesSoQualidade`, `botoesSemQualidade`, `botoesHospedado`, `hospedado` ou `atual`. Ver [6.3](#63-cobrança-pix). |
 | `PIX_MERCHANT_CITY` | `NAO INFORMADO` | Cidade gravada no código Pix, quando o gestor não envia. |
 | `MEDIA_ALLOW_PRIVATE_NETWORK` | — | `1` permite baixar mídia de endereços internos. **Não use em produção.** |
 | `LOG_LEVEL` | `silent` | Nível do logger (`pino`). |
@@ -95,19 +94,12 @@ Todas exigem o token, exceto `/health`. Sem token válido, a resposta é uma **p
 | POST | `/session/pair/:session` | Vinculação por **código de 8 dígitos** em vez de QR. Corpo: `{ number }`. |
 | POST | `/session/calls-block/:session` | Liga ou desliga a recusa automática de ligações. Corpo: `{ enabled }`. |
 
-### Lista "Pix em texto"
-| Método | Rota | Descrição |
-|---|---|---|
-| GET | `/session/pix-text/:session` | Números que recebem o Pix só em texto. |
-| POST | `/session/pix-text/:session/add` | Inclui um número. Corpo: `{ number }` (telefone com DDD) ou `{ jid }`. |
-| POST | `/session/pix-text/:session/remove` | Remove um número. Corpo: `{ jid }`. Remove também a forma com ou sem o nono dígito. |
-
 ### Mensagens
 | Método | Rota | Corpo | Descrição |
 |---|---|---|---|
 | POST | `/api/messages/send` | `session, number, body` | Texto. Simula "digitando" antes de enviar. |
-| POST | `/api/messages/send/pix` | `session, number, amount, body, pix{key,keyType,merchantName,merchantCity?}` | Cobrança Pix com botão "Copiar código Pix" e reserva em texto (ver [6.3](#63-cobrança-pix-e-reserva-em-texto)). |
-| POST | `/api/messages/send/pix-test` | os mesmos da cobrança Pix | Teste: a mesma cobrança nas variações da mensagem de botões (`botoesHospedado`, `botoesSemQualidade`, `botoesSimples`, `botoesSoQualidade`), sem reserva em texto. Devolve o resultado de cada um. |
+| POST | `/api/messages/send/pix` | `session, number, amount, body, pix{key,keyType,merchantName,merchantCity?}` | Cobrança Pix com botão "Copiar código Pix" (ver [6.3](#63-cobrança-pix)). |
+| POST | `/api/messages/send/pix-test` | os mesmos da cobrança Pix | Teste: a mesma cobrança nas variações da mensagem de botões (`botoesHospedado`, `botoesSemQualidade`, `botoesSimples`, `botoesSoQualidade`). Devolve o resultado de cada um. |
 | POST | `/api/messages/send/media` | `session, number, mediaUrl, caption?, type?, fileName?` | Imagem, vídeo, documento ou figurinha. `mediaUrl` pode ser http(s) ou `data:`. |
 | POST | `/api/messages/send/audio-forward` | `session, number, mediaUrl` | Áudio como mensagem de voz. |
 | POST | `/api/numbers/check` | `session, numbers[]` | Verifica até 100 números de uma vez: quais têm WhatsApp. |
@@ -171,15 +163,12 @@ Classe `BaileysSessionManager`:
 | `start` / `restart` / `stop` / `logout` | Ciclo de vida da conexão. `logout` apaga as credenciais. |
 | `startPairing(session, phone)` | Vinculação por código de 8 dígitos. |
 | `restoreSessions()` | Reconecta, ao subir, todas as sessões com `creds.json`. |
-| `shutdown()` | Encerra sem logout e espera as gravações de credenciais. Descarta as reservas de Pix pendentes. |
+| `shutdown()` | Encerra sem logout e espera as gravações de credenciais. |
 | `enqueueSend(session, task)` | Fila por sessão: um envio por vez, intervalo de 1 a 3 s, até 20 na fila e espera máxima de 15 s (senão, 429). |
 | `sendText(session, number, body)` | Texto com "digitando" e confirmação. |
 | `sendMedia(session, number, url, caption, kind, fileName)` | Baixa a mídia com segurança (`downloadBuffer`) e envia. |
 | `sendPixPayment(session, number, payload)` | Valida os dados do Pix e enfileira a cobrança. |
-| `relayPixPayment(...)` | Envia a cobrança com o botão `cta_copy` no formato de `PIX_BUTTON_FORMAT` (`relayPixButton`). Se o número estiver na lista "Pix em texto", usa `relayPixAsText`. |
-| `relayPixAsText(...)` | Envia o texto da cobrança e, 1 s depois, o código Pix sozinho. |
-| `schedulePixFallback` / `runPixFallback` / `cancelPixFallbacks` | Reserva em texto quando o botão não é entregue (ver 6.3). |
-| `listPixTextOnly` / `addPixTextOnly` / `removePixTextOnly` / `isPixTextOnly` / `setPixTextOnly` | Lista "Pix em texto", gravada em `sessions/<sessão>/pix-texto.json`. Trata com e sem o nono dígito como o mesmo número. |
+| `relayPixPayment(...)` | Envia a cobrança com o botão `cta_copy` no formato de `PIX_BUTTON_FORMAT` (`relayPixButton`). |
 | `sendStatus` / `publishStatus` / `deleteStatus` | Status (stories). |
 | `checkNumbers(session, numbers)` | Até 100 números por chamada. `incerto: true` quando a consulta falha, para não descartar um número por engano. |
 | `resolveJid(socket, number)` | Telefone → JID. Retorna 422 se o número não tem WhatsApp. |
@@ -243,16 +232,10 @@ Classe `BaileysSessionManager`:
 - Se o aparelho desvincula pelo celular, o status vira `desconectado` e as credenciais são apagadas.
 - Na hospedagem, o processo pode ser encerrado por ociosidade. A primeira requisição o acorda, e `requireConnectedSocket` espera a sessão salva reconectar antes de enviar.
 
-### 6.3 Cobrança Pix e reserva em texto
-Desde dezembro de 2026, o WhatsApp comum descarta o botão interativo (`native_flow`) vindo de uma conta Business pelo WhatsApp Web: toca a notificação, mas não mostra nada. Com o nome de fluxo `cta_copy`, o servidor recusa (405). O formato que aparece é a **mensagem de botões** com o botão nativo `cta_copy`. Com a marcação de empresa hospedada (`botoesHospedado`, como no Baileys 7.2), quem recebe vê um aviso de serviço da Meta; sem ela (`botoesSimples`, o padrão), o botão aparece sem aviso. Outros aparelhos ainda podem não abrir a mensagem com botão. Ela fica em **um tique** para sempre e o cliente não vê nada.
+### 6.3 Cobrança Pix
+Desde dezembro de 2026, o WhatsApp comum descarta o botão interativo (`native_flow`) vindo de uma conta Business pelo WhatsApp Web: toca a notificação, mas não mostra nada. Com o nome de fluxo `cta_copy`, o servidor recusa (405). O formato que aparece é a **mensagem de botões** com o botão nativo `cta_copy`. Com a marcação de empresa hospedada (`botoesHospedado`, como no Baileys 7.2), quem recebe vê um aviso de serviço da Meta; sem ela (`botoesSimples`, o padrão), o botão aparece sem aviso.
 
-1. **Cliente normal:** recebe a mensagem com o botão "Copiar código Pix".
-2. Se o aviso ✓✓ não chegar em `PIX_FALLBACK_DELAY_MS` (5 min), a API **reenvia o texto da cobrança e o código Pix sozinho**, como mensagens comuns. Em caso de falha, tenta mais 2 vezes, com 1 min de intervalo.
-3. O número entra na lista **"Pix em texto"** (`pix-texto.json`). As próximas cobranças vão **direto em texto**, sem espera e sem duplicar.
-4. Se o botão daquela cobrança chegar depois (o celular só estava sem internet), o número sai da lista sozinho.
-5. O gestor mostra a lista em **Sistema → Pix em texto**, onde dá para adicionar, editar e apagar números.
-
-Limitações: a reserva pendente fica só na memória, então um reinício dentro dos 5 minutos a cancela. O histórico do gestor continua mostrando a mensagem com botão como "não entregue".
+A confirmação devolvida é a do servidor do WhatsApp: não garante que o botão apareceu no celular. Se o WhatsApp mudar de novo, `/api/messages/send/pix-test` manda as variações para um número e mostra qual aparece; `PIX_BUTTON_FORMAT` troca o formato sem mudar o código.
 
 ---
 
@@ -265,20 +248,20 @@ Tudo em `sessions/<sessão>/` (no `.gitignore`):
 | `creds.json` e chaves `*.json` | Credenciais e chaves Signal do WhatsApp. | **Sim: quem tiver estes arquivos controla o número.** |
 | `bloqueio.json` | Recusa de ligações ligada ou desligada. | Não |
 | `status-contacts.json` | Contatos que recebem os Status. | Dados pessoais (telefones) |
-| `pix-texto.json` | Números que recebem o Pix só em texto. | Dados pessoais (telefones) |
 
 ---
 
 ## 8. Testes
 
-`npm test` roda 76 testes (`node --test`), sem WhatsApp real (sockets falsos):
+`npm test` roda 72 testes (`node --test`), sem WhatsApp real (sockets falsos):
 
 | Arquivo | O que cobre |
 |---|---|
 | `auth.test.mjs` | Token obrigatório, `ALLOW_NO_TOKEN`, cabeçalhos aceitos, 404 genérico. |
 | `api-reliability.test.mjs` | Fila (um envio por vez), códigos 400/422/429/500/503, limite da consulta de números, encerramento sem logout. |
 | `send-confirmation.test.mjs` | ACK, timeout e recusa. |
-| `pix-br-code.test.mjs` / `pix-payment.test.mjs` | Código Pix, validação de chave e valor, botão, reserva em texto, lista "Pix em texto" e suas rotas. |
+| `pix-br-code.test.mjs` / `pix-payment.test.mjs` | Código Pix, validação de chave e valor, botão e rota. |
+| `pix-button-formats.test.mjs` | Formatos do botão Pix, formato padrão e rota de teste. |
 | `media-download.test.mjs` | Bloqueio de rede interna, redirecionamentos e limites. |
 | `jid-lookup.test.mjs` / `phone.test.mjs` | Nono dígito, número inexistente, normalização. |
 | `reconnect.test.mjs` | Reconexão após falhas, cancelamento ao parar, tentativas antigas não atrapalham uma nova conexão. |
