@@ -41,9 +41,39 @@ const app = createApp({
   apiToken,
 });
 
-app.listen(port, () => {
+const server = app.listen(port, () => {
   console.log(`Gestor WhatsApp API rodando em http://localhost:${port}`);
   manager.restoreSessions()
     .then((names) => { if (names.length) console.log(`Sessões restauradas no boot: ${names.join(", ")}`); })
     .catch(() => {});
 });
+
+// Encerramento no deploy/reinício: termina os envios em andamento, fecha as
+// conexões do WhatsApp sem logout e espera as credenciais serem gravadas.
+const DRAIN_TIMEOUT_MS = 20_000;
+const FORCE_EXIT_MS = 25_000;
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} recebido: encerrando a API do WhatsApp sem desconectar as sessões.`);
+  setTimeout(() => {
+    console.warn("Encerramento demorou demais; saindo assim mesmo.");
+    process.exit(1);
+  }, FORCE_EXIT_MS).unref();
+  app.locals.draining = true;
+  // close() para de aceitar conexões e espera as requisições em andamento.
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, DRAIN_TIMEOUT_MS);
+    server.close(() => { clearTimeout(timer); resolve(); });
+    server.closeIdleConnections();
+  });
+  try {
+    await manager.shutdown();
+  } catch (error) {
+    console.error("Falha ao encerrar as sessões do WhatsApp:", error instanceof Error ? error.message : error);
+  }
+  console.log("API do WhatsApp encerrada.");
+  process.exit(0);
+}
+for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => void shutdown(signal));

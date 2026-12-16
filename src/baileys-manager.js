@@ -18,6 +18,7 @@ import { brazilJidCandidates, normalizeBrazilPhone, resolveSessionName, toJid } 
 import { downloadBuffer } from "./media-download.js";
 import { pixPaymentParameters } from './pix-payment.js';
 import { sendWithConfirmation } from './send-confirmation.js';
+import { HttpError } from './http-error.js';
 export { downloadBuffer } from "./media-download.js";
 
 const logger = pino({ level: process.env.LOG_LEVEL || "silent" });
@@ -102,28 +103,59 @@ function rememberMessage(session, id, message) {
 // número digitado; o servidor aceitava (um tique) e a mensagem nunca chegava.
 // exists: true/false, ou null quando a própria consulta falhou (rede/sessão).
 export async function lookupJid(socket, jid) {
-  const cacheKey = `${socket.user?.id || "session"}:${jid}`;
-  const cached = jidCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now())
-    return { jid: cached.naoExiste ? jid : cached.jid, exists: !cached.naoExiste };
-  let results;
-  try {
-    results = await socket.onWhatsApp(...brazilJidCandidates(jid));
-  } catch {
-    return { jid, exists: null };
-  }
-  if (!Array.isArray(results)) return { jid, exists: null };
-  const hits = results.filter((item) => item?.exists && typeof item.jid === "string");
-  // Se as duas formas existirem (contas diferentes), vale o número informado.
-  const hit = hits.find((item) => item.jid === jid) || hits[0];
-  if (hit) {
-    jidCache.set(cacheKey, { jid: hit.jid, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
-    return { jid: hit.jid, exists: true };
-  }
-  // Negativa vai pro cache por 1h: o número pode passar a ter WhatsApp depois.
-  jidCache.set(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
-  return { jid, exists: false };
+  return (await lookupJids(socket, [jid]))[0];
 }
+
+// Mesma consulta para vários números, em lotes: cada lote é UMA chamada ao
+// onWhatsApp em vez de uma por número.
+const LOOKUP_BATCH_SIZE = 50;
+export async function lookupJids(socket, jids) {
+  const owner = socket.user?.id || "session";
+  const results = new Map();
+  const pending = [];
+  for (const jid of new Set(jids)) {
+    const cached = jidCache.get(`${owner}:${jid}`);
+    if (cached && cached.expiresAt > Date.now())
+      results.set(jid, { jid: cached.naoExiste ? jid : cached.jid, exists: !cached.naoExiste });
+    else pending.push(jid);
+  }
+  for (let i = 0; i < pending.length; i += LOOKUP_BATCH_SIZE) {
+    const batch = pending.slice(i, i + LOOKUP_BATCH_SIZE);
+    let answers;
+    try {
+      answers = await socket.onWhatsApp(...new Set(batch.flatMap(brazilJidCandidates)));
+    } catch {
+      answers = undefined;
+    }
+    if (!Array.isArray(answers)) {
+      for (const jid of batch) results.set(jid, { jid, exists: null });
+      continue;
+    }
+    const hits = answers.filter((item) => item?.exists && typeof item.jid === "string");
+    const registered = new Set(hits.map((item) => item.jid));
+    for (const jid of batch) {
+      // Se as duas formas existirem (contas diferentes), vale o número
+      // informado: ele é o primeiro candidato.
+      const found = brazilJidCandidates(jid).find((candidate) => registered.has(candidate))
+        // Consulta de um número só: qualquer resposta positiva é dele.
+        ?? (batch.length === 1 ? hits[0]?.jid : undefined);
+      const cacheKey = `${owner}:${jid}`;
+      if (found) {
+        jidCache.set(cacheKey, { jid: found, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
+        results.set(jid, { jid: found, exists: true });
+      } else {
+        // Negativa vai pro cache por 1h: o número pode passar a ter WhatsApp depois.
+        jidCache.set(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
+        results.set(jid, { jid, exists: false });
+      }
+    }
+  }
+  return jids.map((jid) => results.get(jid));
+}
+
+const MAX_NUMBERS_PER_CHECK = 100;
+export const SHUTTING_DOWN_MESSAGE = "Serviço do WhatsApp reiniciando. Tente novamente em instantes.";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class BaileysSessionManager {
   constructor(options = {}) {
@@ -133,6 +165,14 @@ export class BaileysSessionManager {
     this.deliveryWebhookUrl = String(options.deliveryWebhookUrl || "").trim();
     this.deliveryWebhookToken = String(options.deliveryWebhookToken || "").trim();
     this.sessions = new Map();
+    // Fila de envio por sessão: um envio de cada vez, com intervalo aleatório
+    // entre eles. Rajadas de mensagens são um dos motivos de banimento.
+    this.sendGapMs = options.sendGapMs ?? [1_000, 3_000];
+    // O gestor espera 30s por envio: quem passaria tempo demais na fila recebe
+    // 429 antes de enviar, e o gestor tenta de novo sem risco de duplicar.
+    this.sendQueueMaxWaitMs = options.sendQueueMaxWaitMs ?? 15_000;
+    this.sendQueueMaxSize = options.sendQueueMaxSize ?? 20;
+    this.shuttingDown = false;
   }
 
   async forwardDeliveryUpdates(session, updates) {
@@ -202,6 +242,54 @@ export class BaileysSessionManager {
     return names;
   }
 
+  // Executa um envio na fila da sessão. O tempo de espera só é verificado antes
+  // de enviar; depois que o envio começa, ele vai até o fim.
+  async enqueueSend(sessionName, task) {
+    const session = this.getOrCreateState(sessionName);
+    const queue = session.sendQueue ??= { tail: Promise.resolve(), size: 0, lastSentAt: 0 };
+    if (queue.size >= this.sendQueueMaxSize) {
+      throw new HttpError(429, "Fila de envio cheia. Tente novamente em alguns segundos.");
+    }
+    queue.size++;
+    const enqueuedAt = Date.now();
+    const run = queue.tail.then(async () => {
+      try {
+        const [min, max] = this.sendGapMs;
+        const gap = min + Math.random() * Math.max(0, max - min);
+        const wait = Math.max(0, queue.lastSentAt + gap - Date.now());
+        if (Date.now() - enqueuedAt + wait > this.sendQueueMaxWaitMs) {
+          throw new HttpError(429, "Fila de envio ocupada. Tente novamente em alguns segundos.");
+        }
+        if (wait) await sleep(wait);
+        try {
+          return await task();
+        } finally {
+          queue.lastSentAt = Date.now();
+        }
+      } finally {
+        queue.size--;
+      }
+    });
+    queue.tail = run.catch(() => {});
+    return run;
+  }
+
+  // Encerramento do processo (deploy/reinício): fecha as conexões SEM logout,
+  // para o aparelho continuar vinculado, e espera as credenciais terminarem de
+  // ser gravadas. Matar o processo no meio dessa gravação pode deixar o
+  // creds.json pela metade, e aí a sessão pede QR Code de novo.
+  async shutdown({ settleMs = 500 } = {}) {
+    this.shuttingDown = true;
+    const sessions = [...this.sessions.values()];
+    const writes = () => sessions.flatMap((session) => [...session.credsWrites]);
+    const before = writes();
+    await Promise.all(sessions.map((session) => this.stop(session.name)));
+    await Promise.allSettled([...before, ...writes()]);
+    // As chaves de sinal são gravadas pelo próprio Baileys, fora do nosso
+    // alcance: um intervalo curto deixa terminar as gravações já iniciadas.
+    if (settleMs) await sleep(settleMs);
+  }
+
   getState(sessionName) {
     const session = this.getOrCreateState(sessionName);
     // Número conectado (JID do aparelho, ex.: "5531999998888:7@s.whatsapp.net").
@@ -222,6 +310,7 @@ export class BaileysSessionManager {
   }
 
   async start(sessionName) {
+    if (this.shuttingDown) throw new HttpError(503, SHUTTING_DOWN_MESSAGE);
     const session = this.getOrCreateState(sessionName);
     if (session.socket && session.status === "conectado") return this.getState(session.name);
     if (session.starting) {
@@ -280,7 +369,7 @@ export class BaileysSessionManager {
   async startPairing(sessionName, phoneNumber) {
     const number = normalizeBrazilPhone(phoneNumber, this.defaultCountry);
     if (!number || number.length < 10) {
-      throw new Error("Informe um número de telefone válido com DDD (ex.: 11999998888).");
+      throw new HttpError(400, "Informe um número de telefone válido com DDD (ex.: 11999998888).");
     }
     await this.stop(sessionName);
     const session = this.getOrCreateState(sessionName);
@@ -343,22 +432,28 @@ export class BaileysSessionManager {
   }
 
   async sendText(sessionName, number, body) {
-    const socket = await this.requireConnectedSocket(sessionName);
-    const session = this.getOrCreateState(sessionName);
-    const jid = await this.resolveJid(socket, number);
-    await simularDigitacao(socket, jid, String(body || ""));
-    const result = await sendWithConfirmation(socket, jid, { text: String(body || "") },
-      response => rememberMessage(session, response?.key?.id, response?.message));
-    return result;
+    await this.requireConnectedSocket(sessionName);
+    return this.enqueueSend(sessionName, async () => {
+      const socket = await this.requireConnectedSocket(sessionName);
+      const session = this.getOrCreateState(sessionName);
+      const jid = await this.resolveJid(socket, number);
+      await simularDigitacao(socket, jid, String(body || ""));
+      return sendWithConfirmation(socket, jid, { text: String(body || "") },
+        response => rememberMessage(session, response?.key?.id, response?.message));
+    });
   }
 
   async sendPixPayment(sessionName, number, payload) {
     const { body, parameters, referenceId } = pixPaymentParameters(payload);
     if (!/^\+?[\d().\s-]{10,24}$/.test(String(number ?? ''))) {
-      const error = new Error('Informe o telefone do destinatário com DDD.');
-      error.statusCode = 400;
-      throw error;
+      throw new HttpError(400, 'Informe o telefone do destinatário com DDD.');
     }
+    await this.requireConnectedSocket(sessionName);
+    return this.enqueueSend(sessionName,
+      () => this.relayPixPayment(sessionName, number, body, parameters, referenceId));
+  }
+
+  async relayPixPayment(sessionName, number, body, parameters, referenceId) {
     const socket = await this.requireConnectedSocket(sessionName);
     const session = this.getOrCreateState(sessionName);
     const jid = await this.resolveJid(socket, number);
@@ -405,29 +500,40 @@ export class BaileysSessionManager {
   // statusJidList: lista de JIDs que verão o status. Se vazio, envia pra todos
   // os contatos conhecidos da sessão.
   async sendStatus(sessionName, type, payload, statusJidList) {
+    const normalized = String(type || "text").toLowerCase();
+    if (!["text", "image", "video"].includes(normalized)) {
+      throw new HttpError(400, `Tipo de status inválido: ${type}. Use "text", "image" ou "video".`);
+    }
+    if (normalized === "text" && !String(payload?.text || "").trim()) {
+      throw new HttpError(400, "Texto do status é obrigatório.");
+    }
+    if (normalized !== "text" && !payload?.mediaUrl) throw new HttpError(400, "URL da mídia é obrigatória.");
+    await this.requireConnectedSocket(sessionName);
+    // Baixa a mídia fora da fila, para um download lento não segurar outros envios.
+    const media = normalized === "text" ? null : await downloadBuffer(String(payload.mediaUrl));
+    return this.enqueueSend(sessionName,
+      () => this.publishStatus(sessionName, normalized, payload, statusJidList, media));
+  }
+
+  async publishStatus(sessionName, normalized, payload, statusJidList, media) {
     const socket = await this.requireConnectedSocket(sessionName);
     const session = this.getOrCreateState(sessionName);
-    const normalized = String(type || "text").toLowerCase();
 
     let message;
     if (normalized === "text") {
       const texto = String(payload?.text || "");
-      if (!texto.trim()) throw new Error("Texto do status é obrigatório.");
       message = {
         text: texto,
         ...(payload?.backgroundColor ? { backgroundColor: String(payload.backgroundColor) } : {}),
         ...(payload?.font != null ? { font: Number(payload.font) } : {}),
       };
-    } else if (normalized === "image" || normalized === "video") {
-      if (!payload?.mediaUrl) throw new Error("URL da mídia é obrigatória.");
-      const { buffer, contentType } = await downloadBuffer(String(payload.mediaUrl));
+    } else {
+      const { buffer, contentType } = media;
       const mimetype = contentType || mime.lookup(String(payload.mediaUrl).split("?")[0]) ||
         (normalized === "video" ? "video/mp4" : "image/jpeg");
       message = normalized === "video"
         ? { video: buffer, mimetype, caption: String(payload.caption || "") }
         : { image: buffer, mimetype, caption: String(payload.caption || "") };
-    } else {
-      throw new Error(`Tipo de status inválido: ${type}. Use "text", "image" ou "video".`);
     }
 
     // Lista de quem verá. Se não informada, usa todos os contatos válidos da sessão.
@@ -441,7 +547,7 @@ export class BaileysSessionManager {
     const selfJid = normalizeRecipient(socket.user?.id);
     const selfLid = normalizeRecipient(socket.user?.lid);
     if (!destinatarios.some(jid => jid !== selfJid && jid !== selfLid)) {
-      throw new Error("Os contatos do WhatsApp ainda não foram sincronizados. Reconecte o dispositivo e aguarde a sincronização antes de publicar status.");
+      throw new HttpError(409, "Os contatos do WhatsApp ainda não foram sincronizados. Reconecte o dispositivo e aguarde a sincronização antes de publicar status.");
     }
     // LID accounts must resolve phone aliases BEFORE device enumeration.
     // A mixed audience can produce empty device lists and ack 479.
@@ -469,12 +575,12 @@ export class BaileysSessionManager {
         jid === selfJid ? selfLid : jid.endsWith('@lid') ? jid : mapped.get(jid)
       ).filter(Boolean).concat(selfLid))];
       if (!destinatarios.some(jid => jid !== selfLid)) {
-        throw new Error(`Não foi possível sincronizar ${unresolved.length} contato(s) para o status. Nenhum destinatário disponível além da própria conta.`);
+        throw new HttpError(409, `Não foi possível sincronizar ${unresolved.length} contato(s) para o status. Nenhum destinatário disponível além da própria conta.`);
       }
       if (skippedRecipientCount) logger.warn({ session: sessionName, skippedRecipientCount }, 'Status audience excludes unresolved contacts');
     } else {
       if (destinatarios.some(jid => jid.endsWith('@lid'))) {
-        throw new Error("A identidade do WhatsApp ainda precisa ser sincronizada. Reconecte o dispositivo.");
+        throw new HttpError(409, "A identidade do WhatsApp ainda precisa ser sincronizada. Reconecte o dispositivo.");
       }
       if (selfJid && !destinatarios.includes(selfJid)) destinatarios.push(selfJid);
     }
@@ -509,11 +615,11 @@ export class BaileysSessionManager {
         context.key.fromMe !== true || !Array.isArray(context.recipients) || !context.recipients.length ||
         context.recipients.some(jid => typeof jid !== 'string' || !/^\d+@(s\.whatsapp\.net|lid)$/.test(jid)) ||
         !context.ownerJid) {
-      throw new Error('Identificação do status inválida para exclusão.');
+      throw new HttpError(400, 'Identificação do status inválida para exclusão.');
     }
     const socket = await this.requireConnectedSocket(sessionName);
     if (jidNormalizedUser(socket.user.id) !== context.ownerJid)
-      throw new Error('Conecte a mesma conta WhatsApp que publicou este status para apagá-lo.');
+      throw new HttpError(409, 'Conecte a mesma conta WhatsApp que publicou este status para apagá-lo.');
     const response = await generateWAMessage('status@broadcast', { delete: context.key }, {
       userJid: socket.user.id, logger, messageId: generateMessageIDV2(socket.user.id),
     });
@@ -530,21 +636,24 @@ export class BaileysSessionManager {
   }
 
   async sendMedia(sessionName, number, mediaUrl, caption = "", kind = "image", fileName = "") {
-    const socket = await this.requireConnectedSocket(sessionName);
-    const session = this.getOrCreateState(sessionName);
+    await this.requireConnectedSocket(sessionName);
+    // Download e miniatura acontecem fora da fila: só o envio em si espera a vez.
     const { buffer, contentType } = await downloadBuffer(mediaUrl);
     const mimetype = contentType || mime.lookup(String(mediaUrl).split("?")[0]) || "application/octet-stream";
-    const jid = await this.resolveJid(socket, number);
     const payload = buildMediaPayload(kind, buffer, mimetype, caption, fileName);
     // Documentos PDF: embute a miniatura da 1ª página para a prévia aparecer no celular.
     if (payload.document && String(mimetype).toLowerCase().includes("pdf")) {
       const thumb = await gerarThumbnailPdf(buffer);
       if (thumb) payload.jpegThumbnail = thumb;
     }
-    await simularDigitacao(socket, jid, caption || "");
-    const result = await sendWithConfirmation(socket, jid, payload,
-      response => rememberMessage(session, response?.key?.id, response?.message));
-    return result;
+    return this.enqueueSend(sessionName, async () => {
+      const socket = await this.requireConnectedSocket(sessionName);
+      const session = this.getOrCreateState(sessionName);
+      const jid = await this.resolveJid(socket, number);
+      await simularDigitacao(socket, jid, caption || "");
+      return sendWithConfirmation(socket, jid, payload,
+        response => rememberMessage(session, response?.key?.id, response?.message));
+    });
   }
 
   // Confirma que o número tem WhatsApp e devolve o JID canônico retornado pelo
@@ -554,9 +663,10 @@ export class BaileysSessionManager {
   async resolveJid(socket, number) {
     const jid = toJid(number, this.defaultCountry);
     if (jid.endsWith("@g.us")) return jid; // grupos não passam por onWhatsApp
+    if (/^\d{0,9}@s\.whatsapp\.net$/.test(jid)) throw new HttpError(400, `Número inválido: ${number}`);
     // Se a checagem em si falhar (rede/sessão), segue com o JID montado.
     const found = await lookupJid(socket, jid);
-    if (found.exists === false) throw new Error(`Número sem WhatsApp: ${number}`);
+    if (found.exists === false) throw new HttpError(422, `Número sem WhatsApp: ${number}`);
     return found.jid;
   }
 
@@ -565,21 +675,26 @@ export class BaileysSessionManager {
   // incerto=true quando a checagem em si falhou (rede/sessão) — nesses casos NÃO
   // afirmamos que o número não existe, para não descartá-lo por engano.
   async checkNumbers(sessionName, numbers) {
-    const socket = await this.requireConnectedSocket(sessionName);
     const lista = Array.isArray(numbers) ? numbers : [];
-    const out = [];
-    for (const raw of lista) {
-      const number = normalizeBrazilPhone(raw, this.defaultCountry);
-      if (!number || number.length < 10) {
-        out.push({ number: String(raw || ""), exists: false, jid: "" });
-        continue;
-      }
-      const jid = toJid(number, this.defaultCountry);
-      const found = await lookupJid(socket, jid);
-      if (found.exists === null) out.push({ number, exists: true, jid, incerto: true });
-      else out.push({ number, exists: found.exists, jid: found.exists ? found.jid : "" });
+    if (lista.length > MAX_NUMBERS_PER_CHECK) {
+      throw new HttpError(400, `Envie no máximo ${MAX_NUMBERS_PER_CHECK} números por consulta.`);
     }
-    return out;
+    const socket = await this.requireConnectedSocket(sessionName);
+    const entries = lista.map((raw) => {
+      const number = normalizeBrazilPhone(raw, this.defaultCountry);
+      return number && number.length >= 10
+        ? { number, jid: toJid(number, this.defaultCountry) }
+        : { number: String(raw || ""), jid: "" };
+    });
+    const valid = entries.filter((entry) => entry.jid);
+    const found = await lookupJids(socket, valid.map((entry) => entry.jid));
+    const byJid = new Map(valid.map((entry, index) => [entry.jid, found[index]]));
+    return entries.map(({ number, jid }) => {
+      if (!jid) return { number, exists: false, jid: "" };
+      const result = byJid.get(jid);
+      if (result.exists === null) return { number, exists: true, jid, incerto: true };
+      return { number, exists: result.exists, jid: result.exists ? result.jid : "" };
+    });
   }
 
   getOrCreateState(sessionName) {
@@ -601,6 +716,7 @@ export class BaileysSessionManager {
         pairingCode: "",
         rejectCalls: this.loadRejectCalls(name),
         statusContacts: this.loadStatusContacts(name),
+        credsWrites: new Set(),
       });
     }
     return this.sessions.get(name);
@@ -661,6 +777,7 @@ export class BaileysSessionManager {
   async requireConnectedSocket(sessionName) {
     const session = this.getOrCreateState(sessionName);
     if (session.socket && session.status === "conectado") return session.socket;
+    if (this.shuttingDown) throw new HttpError(503, SHUTTING_DOWN_MESSAGE);
 
     // A hospedagem encerra o processo ocioso e o primeiro envio é o que o
     // acorda: nesse momento a sessão salva em disco pode nem ter começado a
@@ -680,7 +797,7 @@ export class BaileysSessionManager {
       if (session.socket && session.status === "conectado") return session.socket;
       if (session.status === "desconectado" || session.status === "erro" || session.status === "qr") break;
     }
-    throw new Error("WhatsApp não conectado. Gere o QR Code, leia no celular e tente novamente.");
+    throw new HttpError(503, "WhatsApp não conectado. Gere o QR Code, leia no celular e tente novamente.");
   }
 
   async createSocket(session) {
@@ -719,7 +836,11 @@ export class BaileysSessionManager {
     session.msgStore = session.msgStore || new Map();
     session.socket = socket;
     socket.ev.on("creds.update", () => {
-      if (session.socket === socket) return saveCreds();
+      if (session.socket !== socket) return;
+      // Guarda a gravação em andamento para o shutdown esperar por ela.
+      const write = Promise.resolve(saveCreds()).finally(() => session.credsWrites.delete(write));
+      session.credsWrites.add(write);
+      return write;
     });
     socket.ev.on("messaging-history.set", ({ contacts }) => this.rememberStatusContacts(session, contacts));
     socket.ev.on("contacts.upsert", contacts => this.rememberStatusContacts(session, contacts));
@@ -876,7 +997,7 @@ export class BaileysSessionManager {
   // Reconecta com backoff exponencial (2s, 4s, 8s... até 30s), sem dar overlap
   // com um start manual nem com outro reconnect em andamento.
   scheduleReconnect(session) {
-    if (session.reconnectTimer || session.starting) return;
+    if (this.shuttingDown || session.reconnectTimer || session.starting) return;
     const attempt = (session.reconnectAttempts || 0) + 1;
     session.reconnectAttempts = attempt;
     const delay = Math.min(30_000, 2_000 * 2 ** (attempt - 1));
