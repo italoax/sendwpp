@@ -127,9 +127,9 @@ test('envia mensagem e botão de copiar o código Pix, sem resumo ou marcação 
   assert.equal(decoded.messageContextInfo?.botMetadata, undefined);
   assert.equal(decoded.buttonsMessage.contextInfo?.forwardedAiBotMessageInfo, undefined);
   assert.equal(biz.attrs.native_flow_name, undefined);
-  // Marcada como serviço hospedado: sem isso o celular de quem recebe não mostra.
-  assert.equal(biz.attrs.host_storage, '2');
-  assert.equal(biz.content[1].attrs.source_type, 'third_party');
+  // Sem marcação de empresa hospedada: ela faz aparecer o aviso da Meta.
+  assert.deepEqual(biz.attrs, {});
+  assert.equal(biz.content.length, 1);
   assert.equal(biz.content[0].attrs.type, 'native_flow');
   assert.equal(biz.content[0].content[0].attrs.name, 'mixed');
 });

@@ -161,9 +161,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Formatos da mensagem com o botão "Copiar código Pix". Desde dezembro de
 // 2026 o WhatsApp comum descarta o botão interativo vindo de conta Business
 // (notificação, mas nada na conversa) e recusa o fluxo "cta_copy" (405). Só
-// apareceu a mensagem de botões marcada como serviço hospedado (D), mas com o
-// aviso de serviço da Meta. E, F e G tiram partes da marcação, para achar a
-// que mostra o botão sem o aviso.
+// aparece a mensagem de botões (D, E, F e G). A marcação de empresa hospedada
+// (D e E) faz aparecer o aviso de serviço da Meta; F e G mostram o botão sem
+// aviso (teste de 16/12/2026). O padrão é o F, sem marcação nenhuma.
 //   kind: interactive (botão interativo) ou buttons (mensagem de botões)
 //   hosted: atributos de empresa hospedada no <biz>
 //   quality: nó <quality_control source_type="third_party">
@@ -251,7 +251,7 @@ export class BaileysSessionManager {
     this.pixFallbacks = new Map();
     // Formato do botão nas cobranças; valor desconhecido volta ao padrão.
     const format = options.pixButtonFormat ?? process.env.PIX_BUTTON_FORMAT;
-    this.pixButtonFormat = Object.hasOwn(PIX_BUTTON_FORMATS, format || '') ? format : 'botoesHospedado';
+    this.pixButtonFormat = Object.hasOwn(PIX_BUTTON_FORMATS, format || '') ? format : 'botoesSimples';
     // Pausa entre os formatos do teste do botão, para chegarem em ordem.
     this.pixTestPauseMs = options.pixTestPauseMs ?? 3_000;
     // Reservas já enviadas, por id da mensagem com botão: se o botão chegar
