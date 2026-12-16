@@ -81,12 +81,14 @@ test('um formato recusado não impede os outros', async () => {
   assert.match(result.results[1].error, /405/);
 });
 
-test('a cobrança normal continua no formato atual', async () => {
+test('a cobrança normal vai no formato D, e PIX_BUTTON_FORMAT troca', async () => {
   const { manager, relays } = fixture();
   await manager.sendPixPayment('test', '11988888888', payment);
-  assert.deepEqual(bizOf(relays[0]).attrs, {});
-  assert.deepEqual(flowOf(relays[0]), { v: '9', name: 'mixed' });
+  assert.equal(decode(relays[0][1]).buttonsMessage.buttons[0].nativeFlowInfo.name, 'cta_copy');
+  assert.equal(bizOf(relays[0]).attrs.host_storage, '2');
   manager.shutdown?.();
+  assert.equal(new BaileysSessionManager({ pixButtonFormat: 'atual' }).pixButtonFormat, 'atual');
+  assert.equal(new BaileysSessionManager({ pixButtonFormat: 'xyz' }).pixButtonFormat, 'botoesHospedado');
 });
 
 test('rota do teste exige token e número', async t => {

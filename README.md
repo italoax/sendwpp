@@ -65,6 +65,7 @@ npm test         # node --test  (todos os arquivos em test/)
 | `SESSION_NAME` / `WA_SESSION_NAME_DEFAULT` | `default` | Sessão usada quando a requisição não informa uma. |
 | `WA_DEFAULT_COUNTRY` | `55` | DDI usado quando o número vem sem ele. |
 | `DELIVERY_WEBHOOK_URL` | — | Endereço do gestor que recebe os avisos de entrega (`/webhook/whatsapp/delivery`). Vazio desliga o repasse. |
+| `PIX_BUTTON_FORMAT` | `botoesHospedado` | Formato do botão Pix: `botoesHospedado` (padrão), `hospedado` ou `atual`. Ver [6.3](#63-cobrança-pix-e-reserva-em-texto). |
 | `PIX_FALLBACK_DELAY_MS` | `300000` (5 min) | Tempo de espera pela entrega do botão Pix antes de reenviar em texto. `0` desliga a reserva. |
 | `PIX_MERCHANT_CITY` | `NAO INFORMADO` | Cidade gravada no código Pix, quando o gestor não envia. |
 | `MEDIA_ALLOW_PRIVATE_NETWORK` | — | `1` permite baixar mídia de endereços internos. **Não use em produção.** |
@@ -106,6 +107,7 @@ Todas exigem o token, exceto `/health`. Sem token válido, a resposta é uma **p
 |---|---|---|---|
 | POST | `/api/messages/send` | `session, number, body` | Texto. Simula "digitando" antes de enviar. |
 | POST | `/api/messages/send/pix` | `session, number, amount, body, pix{key,keyType,merchantName,merchantCity?}` | Cobrança Pix com botão "Copiar código Pix" e reserva em texto (ver [6.3](#63-cobrança-pix-e-reserva-em-texto)). |
+| POST | `/api/messages/send/pix-test` | os mesmos da cobrança Pix | Teste: a mesma cobrança em cada formato de botão (`atual`, `hospedado`, `botoesHospedado`), sem reserva em texto. Devolve o resultado de cada um. |
 | POST | `/api/messages/send/media` | `session, number, mediaUrl, caption?, type?, fileName?` | Imagem, vídeo, documento ou figurinha. `mediaUrl` pode ser http(s) ou `data:`. |
 | POST | `/api/messages/send/audio-forward` | `session, number, mediaUrl` | Áudio como mensagem de voz. |
 | POST | `/api/numbers/check` | `session, numbers[]` | Verifica até 100 números de uma vez: quais têm WhatsApp. |
@@ -174,7 +176,7 @@ Classe `BaileysSessionManager`:
 | `sendText(session, number, body)` | Texto com "digitando" e confirmação. |
 | `sendMedia(session, number, url, caption, kind, fileName)` | Baixa a mídia com segurança (`downloadBuffer`) e envia. |
 | `sendPixPayment(session, number, payload)` | Valida os dados do Pix e enfileira a cobrança. |
-| `relayPixPayment(...)` | Envia a mensagem interativa com botão `cta_copy`. Se o número estiver na lista "Pix em texto", usa `relayPixAsText`. |
+| `relayPixPayment(...)` | Envia a cobrança com o botão `cta_copy` no formato de `PIX_BUTTON_FORMAT` (`relayPixButton`). Se o número estiver na lista "Pix em texto", usa `relayPixAsText`. |
 | `relayPixAsText(...)` | Envia o texto da cobrança e, 1 s depois, o código Pix sozinho. |
 | `schedulePixFallback` / `runPixFallback` / `cancelPixFallbacks` | Reserva em texto quando o botão não é entregue (ver 6.3). |
 | `listPixTextOnly` / `addPixTextOnly` / `removePixTextOnly` / `isPixTextOnly` / `setPixTextOnly` | Lista "Pix em texto", gravada em `sessions/<sessão>/pix-texto.json`. Trata com e sem o nono dígito como o mesmo número. |
@@ -242,7 +244,7 @@ Classe `BaileysSessionManager`:
 - Na hospedagem, o processo pode ser encerrado por ociosidade. A primeira requisição o acorda, e `requireConnectedSocket` espera a sessão salva reconectar antes de enviar.
 
 ### 6.3 Cobrança Pix e reserva em texto
-Alguns aparelhos não abrem a mensagem com botão (formato interativo `native_flow`, usado por contas Business). Ela fica em **um tique** para sempre e o cliente não vê nada.
+Desde dezembro de 2026, o WhatsApp comum descarta o botão interativo (`native_flow`) vindo de uma conta Business pelo WhatsApp Web: toca a notificação, mas não mostra nada. Com o nome de fluxo `cta_copy`, o servidor recusa (405). O formato que aparece é a **mensagem de botões marcada como serviço hospedado** (`botoesHospedado`, o mesmo que o Baileys 7.2 usa): é o padrão. Quem recebe pode ver o aviso de serviço da Meta, e há risco de o WhatsApp restringir o número. Outros aparelhos ainda podem não abrir a mensagem com botão. Ela fica em **um tique** para sempre e o cliente não vê nada.
 
 1. **Cliente normal:** recebe a mensagem com o botão "Copiar código Pix".
 2. Se o aviso ✓✓ não chegar em `PIX_FALLBACK_DELAY_MS` (5 min), a API **reenvia o texto da cobrança e o código Pix sozinho**, como mensagens comuns. Em caso de falha, tenta mais 2 vezes, com 1 min de intervalo.

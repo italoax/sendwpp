@@ -106,24 +106,30 @@ test('envia mensagem e botão de copiar o código Pix, sem resumo ou marcação 
   assert.equal(result.ok, true);
   assert.equal(result.accepted, true);
   const decoded = proto.Message.decode(proto.Message.encode(sends[0][1]).finish());
-  const flow = decoded.interactiveMessage.nativeFlowMessage;
-  assert.equal(flow.buttons.length, 1);
-  assert.equal(flow.buttons[0].name, 'cta_copy');
-  const params = JSON.parse(flow.buttons[0].buttonParamsJson);
+  // Padrão: mensagem de botões com o botão nativo de copiar (formato D).
+  const buttons = decoded.buttonsMessage.buttons;
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].type, proto.Message.ButtonsMessage.Button.Type.NATIVE_FLOW);
+  assert.equal(buttons[0].nativeFlowInfo.name, 'cta_copy');
+  assert.equal(buttons[0].buttonText.displayText, 'Copiar código Pix');
+  const params = JSON.parse(buttons[0].nativeFlowInfo.paramsJson);
   assert.equal(params.display_text, 'Copiar código Pix');
   assert.match(params.copy_code, /^000201/);
   const code = fields(params.copy_code);
   assert.equal(fields(code['26'])['01'], payment.pix.key);
   assert.equal(code['54'], '30.01');
   assert.equal(fields(code['62'])['05'], result.referenceId);
-  assert.equal(decoded.interactiveMessage.body.text, payment.body);
-  assert.equal(decoded.interactiveMessage.header, null);
+  assert.equal(decoded.buttonsMessage.contentText, payment.body);
+  assert.equal(decoded.buttonsMessage.headerType, proto.Message.ButtonsMessage.HeaderType.EMPTY);
   assert.doesNotMatch(JSON.stringify(decoded), /order_details|review_and_pay|payment_info|total_amount|retailer_id|quantity/);
   const biz = sends[0][2].additionalNodes.find(node => node.tag === 'biz');
   assert.equal(sends[0][2].additionalNodes.some(node => node.tag === 'bot'), false, 'Modelo Pix não recebe a marcação de IA');
   assert.equal(decoded.messageContextInfo?.botMetadata, undefined);
-  assert.equal(decoded.interactiveMessage.contextInfo?.forwardedAiBotMessageInfo, undefined);
+  assert.equal(decoded.buttonsMessage.contextInfo?.forwardedAiBotMessageInfo, undefined);
   assert.equal(biz.attrs.native_flow_name, undefined);
+  // Marcada como serviço hospedado: sem isso o celular de quem recebe não mostra.
+  assert.equal(biz.attrs.host_storage, '2');
+  assert.equal(biz.content[1].attrs.source_type, 'third_party');
   assert.equal(biz.content[0].attrs.type, 'native_flow');
   assert.equal(biz.content[0].content[0].attrs.name, 'mixed');
 });
@@ -132,8 +138,8 @@ test('preserva o valor, a formatação e as quebras de linha do modelo sem acres
   const { manager, sends } = fixture();
   const body = 'Olá, *Maria*!\n\n💰 Valor: R$ 30,00\n\nEnvie o comprovante para confirmar.';
   await manager.sendPixPayment('test', '11999999999', { ...payment, amount: '30.00', body });
-  const params = JSON.parse(sends[0][1].interactiveMessage.nativeFlowMessage.buttons[0].buttonParamsJson);
-  assert.equal(sends[0][1].interactiveMessage.body.text, body);
+  const params = JSON.parse(sends[0][1].buttonsMessage.buttons[0].nativeFlowInfo.paramsJson);
+  assert.equal(sends[0][1].buttonsMessage.contentText, body);
   assert.equal(fields(params.copy_code)['54'], '30.00');
   assert.equal(fields(fields(params.copy_code)['26'])['01'], payment.pix.key);
   assert.equal(params.order, undefined);
@@ -195,7 +201,7 @@ function fallbackFixture(delay = 20, sessionsDir = mkdtempSync(join(tmpdir(), 's
 }
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const codeOf = relays =>
-  JSON.parse(relays[0][1].interactiveMessage.nativeFlowMessage.buttons[0].buttonParamsJson).copy_code;
+  JSON.parse(relays[0][1].buttonsMessage.buttons[0].nativeFlowInfo.paramsJson).copy_code;
 
 test('sem entrega do botão, reenvia o texto e depois o código Pix sozinho', async () => {
   const { manager, relays, texts } = fallbackFixture();

@@ -167,7 +167,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 //   mostram esses formatos vindos de empresa hospedada). Quem recebe pode ver
 //   o aviso "esta empresa usa um serviço seguro da Meta".
 // O formato com o nome "cta_copy" (igual ao WhatsApp Web) foi recusado pelo
-// servidor (405) e saiu do teste.
+// servidor (405) e saiu do teste. No teste de 16/12/2026 só o D apareceu no
+// celular de quem recebe: é o padrão das cobranças (PIX_BUTTON_FORMAT muda).
 export const PIX_BUTTON_FORMATS = {
   atual: 'formato A (atual)',
   hospedado: 'formato C (botão, serviço hospedado)',
@@ -240,6 +241,9 @@ export class BaileysSessionManager {
     this.pixFallbackDelayMs = options.pixFallbackDelayMs ??
       Number(process.env.PIX_FALLBACK_DELAY_MS ?? 5 * 60_000);
     this.pixFallbacks = new Map();
+    // Formato do botão nas cobranças; valor desconhecido volta ao padrão.
+    const format = options.pixButtonFormat ?? process.env.PIX_BUTTON_FORMAT;
+    this.pixButtonFormat = Object.hasOwn(PIX_BUTTON_FORMATS, format || '') ? format : 'botoesHospedado';
     // Pausa entre os formatos do teste do botão, para chegarem em ordem.
     this.pixTestPauseMs = options.pixTestPauseMs ?? 3_000;
     // Reservas já enviadas, por id da mensagem com botão: se o botão chegar
@@ -535,7 +539,7 @@ export class BaileysSessionManager {
     // Cliente que já não recebeu o botão: vai direto em texto, sem esperar a reserva.
     if (this.isPixTextOnly(session.name, jid))
       return this.relayPixAsText(socket, session, jid, body, parameters.copy_code, referenceId);
-    const messageId = await this.relayPixButton(socket, session, jid, body, parameters, 'atual');
+    const messageId = await this.relayPixButton(socket, session, jid, body, parameters, this.pixButtonFormat);
     const fallbackScheduled = this.schedulePixFallback(
       session.name, messageId, jid, body, parameters.copy_code);
     // Confirmação de transporte; não representa pagamento nem exibição no celular.
