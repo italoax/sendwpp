@@ -158,42 +158,50 @@ const MAX_NUMBERS_PER_CHECK = 100;
 export const SHUTTING_DOWN_MESSAGE = "Serviço do WhatsApp reiniciando. Tente novamente em instantes.";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Formatos da mensagem com o botão "Copiar código Pix". Alguns celulares
-// confirmam a entrega (✓✓) mas não mostram nada; o teste manda cada formato
-// para ver qual aparece.
-// - atual: botão interativo com o fluxo genérico "mixed".
-// - hospedado / botoesHospedado: marcam a mensagem como vinda de um serviço
-//   hospedado da Meta, como o Baileys 7.2 faz com botões e listas (os apps só
-//   mostram esses formatos vindos de empresa hospedada). Quem recebe pode ver
-//   o aviso "esta empresa usa um serviço seguro da Meta".
-// O formato com o nome "cta_copy" (igual ao WhatsApp Web) foi recusado pelo
-// servidor (405) e saiu do teste. No teste de 16/12/2026 só o D apareceu no
-// celular de quem recebe: é o padrão das cobranças (PIX_BUTTON_FORMAT muda).
-export const PIX_BUTTON_FORMATS = {
-  atual: 'formato A (atual)',
-  hospedado: 'formato C (botão, serviço hospedado)',
-  botoesHospedado: 'formato D (mensagem de botões, serviço hospedado)',
+// Formatos da mensagem com o botão "Copiar código Pix". Desde dezembro de
+// 2026 o WhatsApp comum descarta o botão interativo vindo de conta Business
+// (notificação, mas nada na conversa) e recusa o fluxo "cta_copy" (405). Só
+// apareceu a mensagem de botões marcada como serviço hospedado (D), mas com o
+// aviso de serviço da Meta. E, F e G tiram partes da marcação, para achar a
+// que mostra o botão sem o aviso.
+//   kind: interactive (botão interativo) ou buttons (mensagem de botões)
+//   hosted: atributos de empresa hospedada no <biz>
+//   quality: nó <quality_control source_type="third_party">
+//   test: entra no teste do botão
+const FORMATS = {
+  atual: { label: 'formato A (atual)', kind: 'interactive', hosted: false, quality: false, test: false },
+  hospedado: { label: 'formato C (botão, serviço hospedado)', kind: 'interactive', hosted: true, quality: true, test: false },
+  botoesHospedado: { label: 'formato D (com aviso da Meta)', kind: 'buttons', hosted: true, quality: true, test: true },
+  botoesSemQualidade: { label: 'formato E (sem controle de qualidade)', kind: 'buttons', hosted: true, quality: false, test: true },
+  botoesSimples: { label: 'formato F (sem marcação)', kind: 'buttons', hosted: false, quality: false, test: true },
+  botoesSoQualidade: { label: 'formato G (só controle de qualidade)', kind: 'buttons', hosted: false, quality: true, test: true },
 };
+export const PIX_BUTTON_FORMATS = Object.fromEntries(
+  Object.entries(FORMATS).map(([name, format]) => [name, format.label]));
+export const PIX_TEST_FORMATS = Object.keys(FORMATS).filter(name => FORMATS[name].test);
 
-const mixedFlow = () => ({
-  tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
-  content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
-});
-
-export function pixBizNode(format) {
-  if (format === 'atual') return { tag: 'biz', attrs: {}, content: [mixedFlow()] };
-  if (format === 'hospedado' || format === 'botoesHospedado')
-    return {
-      tag: 'biz',
-      attrs: { actual_actors: '2', host_storage: '2', privacy_mode_ts: String(Math.floor(Date.now() / 1000)) },
-      content: [mixedFlow(), { tag: 'quality_control', attrs: { source_type: 'third_party' } }],
-    };
-  throw new HttpError(400, 'Formato de botão Pix desconhecido.');
+function pixFormat(name) {
+  const format = FORMATS[name];
+  if (!format) throw new HttpError(400, 'Formato de botão Pix desconhecido.');
+  return format;
 }
 
-export function pixButtonContent(body, parameters, format = 'atual') {
+export function pixBizNode(name) {
+  const format = pixFormat(name);
+  const content = [{
+    tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
+    content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
+  }];
+  if (format.quality) content.push({ tag: 'quality_control', attrs: { source_type: 'third_party' } });
+  const attrs = format.hosted
+    ? { actual_actors: '2', host_storage: '2', privacy_mode_ts: String(Math.floor(Date.now() / 1000)) }
+    : {};
+  return { tag: 'biz', attrs, content };
+}
+
+export function pixButtonContent(body, parameters, name = 'atual') {
   const paramsJson = JSON.stringify(parameters);
-  if (format === 'botoesHospedado')
+  if (pixFormat(name).kind === 'buttons')
     return {
       buttonsMessage: {
         contentText: body,
@@ -583,7 +591,7 @@ export class BaileysSessionManager {
       const session = this.getOrCreateState(sessionName);
       const jid = await this.resolveJid(socket, number);
       const results = [];
-      for (const [index, format] of Object.keys(PIX_BUTTON_FORMATS).entries()) {
+      for (const [index, format] of PIX_TEST_FORMATS.entries()) {
         if (index) await sleep(this.pixTestPauseMs);
         const label = `Teste ${PIX_BUTTON_FORMATS[format]}`;
         try {
