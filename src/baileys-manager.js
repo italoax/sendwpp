@@ -80,6 +80,25 @@ async function rejectCallSafe(socket, callId, callFrom) {
 // pra evitar colisão se outra sessão consultar o mesmo número.
 const jidCache = new Map();
 const JID_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+// Limite do cache: ao passar dele, tira as entradas vencidas e, se ainda
+// estiver cheio, as mais antigas. Sem isso o Map só crescia.
+const JID_CACHE_MAX = 5000;
+function cacheJid(key, value) {
+  jidCache.delete(key);
+  jidCache.set(key, value);
+  if (jidCache.size <= JID_CACHE_MAX) return;
+  const now = Date.now();
+  for (const [k, entry] of jidCache) if (entry.expiresAt <= now) jidCache.delete(k);
+  for (const k of jidCache.keys()) {
+    if (jidCache.size <= JID_CACHE_MAX) break;
+    jidCache.delete(k);
+  }
+}
+export const jidCacheSize = () => jidCache.size;
+
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
 
 // Guarda as ultimas mensagens (enviadas/recebidas) por id, por sessao. Serve pro
 // getMessage do Baileys responder a "retry receipts": quando o aparelho do
@@ -142,11 +161,11 @@ export async function lookupJids(socket, jids) {
         ?? (batch.length === 1 ? hits[0]?.jid : undefined);
       const cacheKey = `${owner}:${jid}`;
       if (found) {
-        jidCache.set(cacheKey, { jid: found, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
+        cacheJid(cacheKey, { jid: found, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
         results.set(jid, { jid: found, exists: true });
       } else {
         // Negativa vai pro cache por 1h: o número pode passar a ter WhatsApp depois.
-        jidCache.set(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
+        cacheJid(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
         results.set(jid, { jid, exists: false });
       }
     }
@@ -267,7 +286,6 @@ export class BaileysSessionManager {
 
     for (let offset = 0; offset < events.length; offset += 100) {
       const batch = events.slice(offset, offset + 100);
-      let delivered = false;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const response = await fetch(this.deliveryWebhookUrl, {
@@ -282,7 +300,6 @@ export class BaileysSessionManager {
           const result = await response.json().catch(() => null);
           if (!response.ok || result?.ok !== true || result.processed < batch.length)
             throw new Error(`Confirmação rejeitada (HTTP ${response.status})`);
-          delivered = true;
           break;
         } catch (error) {
           if (attempt === 2) {
@@ -295,7 +312,6 @@ export class BaileysSessionManager {
           await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
         }
       }
-      if (!delivered) continue;
     }
   }
 
@@ -389,6 +405,10 @@ export class BaileysSessionManager {
     if (this.shuttingDown) throw new HttpError(503, SHUTTING_DOWN_MESSAGE);
     const session = this.getOrCreateState(sessionName);
     if (session.socket && session.status === "conectado") return this.getState(session.name);
+    // QR Code ou código de pareamento já na tela: abrir outra conexão deixaria a
+    // primeira viva, e ela depois derrubaria a sessão ("aberta em outro lugar").
+    if (session.socket && (session.status === "qr" || session.status === "pairing"))
+      return this.getState(session.name);
     if (session.starting) {
       await session.starting;
       return this.getState(session.name);

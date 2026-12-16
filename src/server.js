@@ -3,8 +3,8 @@ import { createApp } from "./app.js";
 import { BaileysSessionManager } from "./baileys-manager.js";
 import { sessionStorageDirectory } from './session-storage.js';
 
-// A libsignal escreve o estado criptogrÃ¡fico das sessÃµes diretamente em
-// console.info/warn. Esses objetos incluem chaves privadas e nÃ£o podem ir para
+// A libsignal escreve o estado criptográfico das sessões diretamente em
+// console.info/warn. Esses objetos incluem chaves privadas e não podem ir para
 // os logs da hospedagem. Suprime somente as mensagens que carregam esse estado.
 const LOGS_PRIVADOS_LIBSIGNAL = [
   /^Closing session:/,
