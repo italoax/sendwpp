@@ -172,6 +172,15 @@ export class BaileysSessionManager {
     // 429 antes de enviar, e o gestor tenta de novo sem risco de duplicar.
     this.sendQueueMaxWaitMs = options.sendQueueMaxWaitMs ?? 15_000;
     this.sendQueueMaxSize = options.sendQueueMaxSize ?? 20;
+    // Reserva do Pix: alguns aparelhos não abrem a mensagem com botão e ela
+    // fica em um tique. Sem confirmação de entrega nesse prazo, o texto e o
+    // código vão de novo como mensagens comuns. 0 desliga a reserva.
+    this.pixFallbackDelayMs = options.pixFallbackDelayMs ??
+      Number(process.env.PIX_FALLBACK_DELAY_MS ?? 5 * 60_000);
+    this.pixFallbacks = new Map();
+    // Reservas já enviadas, por id da mensagem com botão: se o botão chegar
+    // depois, o cliente só estava sem internet e volta a receber o botão.
+    this.pixFallbackSent = new Map();
     this.shuttingDown = false;
   }
 
@@ -280,6 +289,8 @@ export class BaileysSessionManager {
   // creds.json pela metade, e aí a sessão pede QR Code de novo.
   async shutdown({ settleMs = 500 } = {}) {
     this.shuttingDown = true;
+    for (const entry of this.pixFallbacks.values()) clearTimeout(entry.timer);
+    this.pixFallbacks.clear();
     const sessions = [...this.sessions.values()];
     const writes = () => sessions.flatMap((session) => [...session.credsWrites]);
     const before = writes();
@@ -457,6 +468,9 @@ export class BaileysSessionManager {
     const socket = await this.requireConnectedSocket(sessionName);
     const session = this.getOrCreateState(sessionName);
     const jid = await this.resolveJid(socket, number);
+    // Cliente que já não recebeu o botão: vai direto em texto, sem esperar a reserva.
+    if (this.isPixTextOnly(session.name, jid))
+      return this.relayPixAsText(socket, session, jid, body, parameters.copy_code, referenceId);
     const message = generateWAMessageFromContent(jid, {
       interactiveMessage: {
         body: { text: body },
@@ -489,8 +503,149 @@ export class BaileysSessionManager {
       throw new Error('O WhatsApp não confirmou o envio da cobrança. Confira a conversa antes de tentar novamente.');
     if (node.attrs?.error)
       throw new Error(`O WhatsApp recusou a cobrança Pix (código ${node.attrs.error}).`);
+    const fallbackScheduled = this.schedulePixFallback(
+      session.name, message.key.id, jid, body, parameters.copy_code);
     // Confirmação de transporte; não representa pagamento nem exibição no celular.
-    return { ok: true, messageId: message.key.id, referenceId, accepted: true, confirmed: true };
+    return { ok: true, messageId: message.key.id, referenceId, accepted: true, confirmed: true, fallbackScheduled };
+  }
+
+  // Texto da cobrança e, em seguida, o código sozinho (o cliente segura o dedo
+  // na mensagem e copia). Funciona em qualquer aparelho.
+  async relayPixAsText(socket, session, jid, body, code, referenceId) {
+    const remember = response => rememberMessage(session, response?.key?.id, response?.message);
+    const first = await sendWithConfirmation(socket, jid, { text: body }, remember);
+    if (!first.ok)
+      throw new Error(first.pending
+        ? 'O WhatsApp não confirmou o envio da cobrança. Confira a conversa antes de tentar novamente.'
+        : 'O WhatsApp recusou a cobrança Pix.');
+    await sleep(1_000);
+    const second = await sendWithConfirmation(socket, jid, { text: code }, remember);
+    // A cobrança já saiu: o erro não pode ser tratado como seguro para repetir.
+    if (!second.ok)
+      throw new Error('A cobrança foi enviada, mas o WhatsApp não confirmou o código Pix. Confira a conversa antes de reenviar.');
+    return { ok: true, messageId: first.messageId, referenceId, accepted: true, confirmed: true,
+      fallbackScheduled: false, textOnly: true };
+  }
+
+  // Agenda o reenvio em texto. Fica só na memória: um reinício da API antes do
+  // prazo cancela a reserva daquela cobrança.
+  schedulePixFallback(sessionName, messageId, jid, body, code) {
+    const delay = Number(this.pixFallbackDelayMs);
+    if (!Number.isFinite(delay) || delay <= 0 || !messageId || !code) return false;
+    const entry = { sessionName, jid, body, code, attempts: 0, timer: null };
+    const arm = (wait) => {
+      entry.timer = setTimeout(() => void this.runPixFallback(messageId, entry, arm), wait);
+      entry.timer.unref?.();
+    };
+    this.pixFallbacks.set(messageId, entry);
+    arm(delay);
+    return true;
+  }
+
+  async runPixFallback(messageId, entry, arm) {
+    if (this.pixFallbacks.get(messageId) !== entry || this.shuttingDown) return;
+    entry.attempts++;
+    try {
+      const sent = await this.enqueueSend(entry.sessionName, async () => {
+        // Confere de novo: a entrega pode ter sido confirmada enquanto esperava a fila.
+        if (this.pixFallbacks.get(messageId) !== entry) return false;
+        const socket = await this.requireConnectedSocket(entry.sessionName);
+        const session = this.getOrCreateState(entry.sessionName);
+        const remember = response => rememberMessage(session, response?.key?.id, response?.message);
+        if (entry.body) {
+          const first = await sendWithConfirmation(socket, entry.jid, { text: entry.body }, remember);
+          if (!first.ok && !first.pending) throw new Error(first.error || 'Texto da reserva recusado.');
+        }
+        // O código vai sozinho: o cliente segura o dedo na mensagem e copia.
+        await sleep(1_000);
+        const second = await sendWithConfirmation(socket, entry.jid, { text: entry.code }, remember);
+        if (!second.ok && !second.pending) throw new Error(second.error || 'Código da reserva recusado.');
+        return true;
+      });
+      if (!sent) return;
+      this.pixFallbacks.delete(messageId);
+      // Daqui em diante este cliente recebe o Pix direto em texto.
+      this.setPixTextOnly(entry.sessionName, entry.jid, true);
+      this.pixFallbackSent.set(messageId, { sessionName: entry.sessionName, jid: entry.jid });
+      if (this.pixFallbackSent.size > 500)
+        this.pixFallbackSent.delete(this.pixFallbackSent.keys().next().value);
+      logger.info({ session: entry.sessionName, messageId }, "Pix reenviado em texto: o botão não foi entregue");
+    } catch (error) {
+      if (this.pixFallbacks.get(messageId) !== entry) return;
+      if (entry.attempts >= 3) {
+        this.pixFallbacks.delete(messageId);
+        logger.warn({ session: entry.sessionName, messageId, error: error?.message || String(error) },
+          "Desistindo do reenvio do Pix em texto");
+        return;
+      }
+      arm(60_000);
+    }
+  }
+
+  // Entregue (✓✓), lido ou reproduzido: o botão chegou, a reserva não é mais necessária.
+  cancelPixFallbacks(updates) {
+    for (const event of updates || []) {
+      const id = event?.key?.id;
+      if (event?.key?.fromMe !== true || !id || Number(event.update?.status) < 3) continue;
+      const late = this.pixFallbackSent.get(id);
+      if (late) {
+        // O botão chegou depois da reserva: o celular só estava sem internet.
+        this.pixFallbackSent.delete(id);
+        this.setPixTextOnly(late.sessionName, late.jid, false);
+      }
+      const entry = this.pixFallbacks.get(id);
+      if (!entry) continue;
+      clearTimeout(entry.timer);
+      this.pixFallbacks.delete(id);
+    }
+  }
+
+  // Clientes que recebem o Pix só em texto, gravados na pasta da sessão para
+  // sobreviver a reinícios (como o bloqueio de chamadas).
+  pixTextOnlyFile(sessionName) {
+    return path.join(this.sessionsDir, sessionName, "pix-texto.json");
+  }
+
+  pixTextOnlySet(sessionName) {
+    const session = this.getOrCreateState(sessionName);
+    if (!session.pixTextOnly) {
+      try {
+        const list = JSON.parse(fs.readFileSync(this.pixTextOnlyFile(session.name), "utf8"));
+        session.pixTextOnly = new Set(Array.isArray(list) ? list.map(String) : []);
+      } catch {
+        session.pixTextOnly = new Set();
+      }
+    }
+    return session.pixTextOnly;
+  }
+
+  // Lista e remoção manual, usadas pela tela "Pix em texto" do gestor.
+  listPixTextOnly(sessionName) {
+    return [...this.pixTextOnlySet(sessionName)].sort();
+  }
+
+  removePixTextOnly(sessionName, jid) {
+    this.setPixTextOnly(sessionName, String(jid ?? "").trim(), false);
+    return this.listPixTextOnly(sessionName);
+  }
+
+  isPixTextOnly(sessionName, jid) {
+    return this.pixTextOnlySet(sessionName).has(String(jid));
+  }
+
+  setPixTextOnly(sessionName, jid, value) {
+    const set = this.pixTextOnlySet(sessionName);
+    if (set.has(String(jid)) === Boolean(value)) return;
+    if (value) set.add(String(jid));
+    else set.delete(String(jid));
+    const name = this.getOrCreateState(sessionName).name;
+    try {
+      fs.mkdirSync(path.join(this.sessionsDir, name), { recursive: true });
+      fs.writeFileSync(this.pixTextOnlyFile(name), JSON.stringify([...set]));
+    } catch (error) {
+      // Sem gravar, a escolha vale até o próximo reinício.
+      logger.warn({ session: name, error: error?.message }, "Falha ao salvar clientes com Pix em texto");
+    }
   }
 
   // Publica um Status (story) do WhatsApp. Tipo:
@@ -855,6 +1010,7 @@ export class BaileysSessionManager {
     });
     socket.ev.on("messages.update", (updates) => {
       if (session.socket !== socket) return;
+      this.cancelPixFallbacks(updates);
       void this.forwardDeliveryUpdates(session, updates);
     });
 

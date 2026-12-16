@@ -5,6 +5,9 @@ import { proto } from '@whiskeysockets/baileys';
 import { pixPaymentParameters } from '../src/pix-payment.js';
 import { BaileysSessionManager } from '../src/baileys-manager.js';
 import { createApp } from '../src/app.js';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const payment = {
   amount: '30.01', body: 'Mensalidade',
@@ -169,4 +172,113 @@ test('rota exige autenticação e retorna erro 400 para dados inválidos', async
   assert.equal(response.status, 200);
   assert.equal((await response.json()).accepted, true);
   assert.equal(sends.length, 1);
+});
+
+// Reserva em texto: quando o botão do Pix não é entregue, o texto e o código
+// vão de novo como mensagens comuns.
+function fallbackFixture(delay = 20, sessionsDir = mkdtempSync(join(tmpdir(), 'sendwpp-pix-'))) {
+  const manager = new BaileysSessionManager({ pixFallbackDelayMs: delay, sendGapMs: [0, 0], sessionsDir });
+  const session = manager.getOrCreateState('test');
+  const relays = [], texts = [];
+  session.status = 'conectado';
+  session.socket = {
+    user: { id: '5511999999999:7@s.whatsapp.net' },
+    waitForMessage: async () => ({ tag: 'ack', attrs: { class: 'message' } }),
+    relayMessage: async (...args) => { relays.push(args); },
+    sendMessage: async (jid, payload, { messageId }) => {
+      texts.push([jid, payload.text]);
+      return { key: { id: messageId }, message: { conversation: payload.text } };
+    },
+  };
+  manager.resolveJid = async () => '5511888888888@s.whatsapp.net';
+  return { manager, relays, texts, sessionsDir };
+}
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const codeOf = relays =>
+  JSON.parse(relays[0][1].interactiveMessage.nativeFlowMessage.buttons[0].buttonParamsJson).copy_code;
+
+test('sem entrega do botão, reenvia o texto e depois o código Pix sozinho', async () => {
+  const { manager, relays, texts } = fallbackFixture();
+  const result = await manager.sendPixPayment('test', '11999999999', payment);
+  assert.equal(result.fallbackScheduled, true);
+  // Só o aviso do servidor (um tique) não cancela a reserva.
+  manager.cancelPixFallbacks([{ key: { id: result.messageId, fromMe: true }, update: { status: 2 } }]);
+  await wait(1_400);
+  assert.deepEqual(texts, [
+    ['5511888888888@s.whatsapp.net', payment.body],
+    ['5511888888888@s.whatsapp.net', codeOf(relays)],
+  ]);
+  assert.equal(manager.pixFallbacks.size, 0);
+});
+
+test('botão entregue (✓✓) cancela a reserva e nada é reenviado', async () => {
+  const { manager, texts } = fallbackFixture(50);
+  const result = await manager.sendPixPayment('test', '11999999999', payment);
+  manager.cancelPixFallbacks([{ key: { id: result.messageId, fromMe: true }, update: { status: 3 } }]);
+  await wait(150);
+  assert.equal(texts.length, 0);
+  assert.equal(manager.pixFallbacks.size, 0);
+});
+
+test('reserva desligada com prazo 0 e cancelada no encerramento', async () => {
+  const off = fallbackFixture(0);
+  assert.equal((await off.manager.sendPixPayment('test', '11999999999', payment)).fallbackScheduled, false);
+  const { manager, texts } = fallbackFixture(50);
+  await manager.sendPixPayment('test', '11999999999', payment);
+  manager.stop = async () => {};
+  await manager.shutdown({ settleMs: 0 });
+  await wait(150);
+  assert.equal(texts.length, 0);
+});
+
+test('cliente que precisou da reserva recebe as próximas cobranças direto em texto', async () => {
+  const { manager, relays, texts, sessionsDir } = fallbackFixture();
+  await manager.sendPixPayment('test', '11999999999', payment);
+  await wait(1_400);
+  assert.equal(relays.length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(sessionsDir, 'test', 'pix-texto.json'), 'utf8')),
+    ['5511888888888@s.whatsapp.net']);
+  texts.length = 0;
+  const result = await manager.sendPixPayment('test', '11999999999', payment);
+  assert.equal(result.textOnly, true);
+  assert.equal(result.fallbackScheduled, false);
+  assert.equal(relays.length, 1, 'sem novo botão');
+  assert.equal(texts.length, 2);
+  assert.equal(texts[0][1], payment.body);
+  assert.match(texts[1][1], /^000201/);
+  // A anotação sobrevive a um reinício da API.
+  const restarted = fallbackFixture(20, sessionsDir);
+  assert.equal((await restarted.manager.sendPixPayment('test', '11999999999', payment)).textOnly, true);
+  assert.equal(restarted.relays.length, 0);
+});
+
+test('botão entregue depois da reserva devolve o cliente ao envio com botão', async () => {
+  const { manager, relays, sessionsDir } = fallbackFixture();
+  const first = await manager.sendPixPayment('test', '11999999999', payment);
+  await wait(1_400);
+  manager.cancelPixFallbacks([{ key: { id: first.messageId, fromMe: true }, update: { status: 3 } }]);
+  assert.deepEqual(JSON.parse(readFileSync(join(sessionsDir, 'test', 'pix-texto.json'), 'utf8')), []);
+  const next = await manager.sendPixPayment('test', '11999999999', payment);
+  assert.equal(next.textOnly, undefined);
+  assert.equal(relays.length, 2);
+});
+
+test('rotas listam e removem clientes do Pix em texto, com token', async t => {
+  const { manager } = fallbackFixture();
+  manager.setPixTextOnly('test', '5511888888888@s.whatsapp.net', true);
+  const server = createServer(createApp({ manager, apiToken: 'test-token' }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' };
+  assert.equal((await fetch(`${base}/session/pix-text/test`)).status, 404, 'sem token');
+  assert.deepEqual((await (await fetch(`${base}/session/pix-text/test`, { headers })).json()).numbers,
+    ['5511888888888@s.whatsapp.net']);
+  const invalid = await fetch(`${base}/session/pix-text/test/remove`, { method: 'POST', headers, body: JSON.stringify({ jid: '../x' }) });
+  assert.equal(invalid.status, 400);
+  const removed = await fetch(`${base}/session/pix-text/test/remove`, {
+    method: 'POST', headers, body: JSON.stringify({ jid: '5511888888888@s.whatsapp.net' }),
+  });
+  assert.deepEqual((await removed.json()).numbers, []);
+  assert.equal(manager.isPixTextOnly('test', '5511888888888@s.whatsapp.net'), false);
 });

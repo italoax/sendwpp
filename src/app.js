@@ -103,6 +103,19 @@ export function createApp({ manager, apiToken }) {
     res.json({ ok: true, session: req.params.session, rejectCalls: result });
   }));
 
+  // Clientes que recebem o Pix só em texto (o botão não chegava ao aparelho).
+  app.get("/session/pix-text/:session", route(async (req, res) => {
+    res.json({ ok: true, session: req.params.session, numbers: manager.listPixTextOnly(req.params.session) });
+  }));
+
+  // Devolve o cliente ao envio com botão.
+  app.post("/session/pix-text/:session/remove", route(async (req, res) => {
+    const jid = field(req.body, ["jid", "number"]);
+    if (!jid || !/^[\d:]+@(s\.whatsapp\.net|lid)$/.test(String(jid)))
+      return badRequest(res, "Informe o número do WhatsApp (jid).");
+    res.json({ ok: true, session: req.params.session, numbers: manager.removePixTextOnly(req.params.session, jid) });
+  }));
+
   // Checa em lote se cada número tem WhatsApp (no máximo 100 por chamada).
   app.post("/api/numbers/check", route(async (req, res) => {
     const numbers = [req.body?.numbers, req.body?.numeros].find(Array.isArray) ?? [];
