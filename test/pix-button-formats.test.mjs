@@ -30,42 +30,61 @@ function fixture() {
 }
 
 const decode = message => proto.Message.decode(proto.Message.encode(message).finish());
-const flowOf = ([, , options]) => options.additionalNodes[0].content[0].content[0].attrs;
+const bizOf = ([, , options]) => options.additionalNodes[0];
+const flowOf = relay => bizOf(relay).content[0].content[0].attrs;
 
-test('o teste manda a mesma cobrança nos dois formatos, mudando só o nome do fluxo', async () => {
+test('o teste manda a mesma cobrança em cada formato', async () => {
   const { manager, relays, sessionsDir } = fixture();
   const result = await manager.sendPixFormatTest('test', '11988888888', payment);
   assert.equal(result.ok, true);
   assert.deepEqual(result.results.map(item => item.format), Object.keys(PIX_BUTTON_FORMATS));
   assert.ok(result.results.every(item => item.ok && item.messageId));
-  assert.equal(relays.length, 2);
+  assert.equal(relays.length, 3);
+  const [a, c, d] = relays.map(([, message]) => decode(message));
+  // A: como vai hoje.
+  assert.deepEqual(bizOf(relays[0]).attrs, {});
   assert.deepEqual(flowOf(relays[0]), { v: '9', name: 'mixed' });
-  assert.deepEqual(flowOf(relays[1]), { name: 'cta_copy' });
-  const [a, b] = relays.map(([, message]) => decode(message).interactiveMessage);
-  const codes = [a, b].map(m => JSON.parse(m.nativeFlowMessage.buttons[0].buttonParamsJson).copy_code);
-  assert.equal(codes[0], codes[1], 'o mesmo código nos dois formatos');
-  assert.match(a.body.text, /^\*Teste formato A/);
-  assert.match(b.body.text, /^\*Teste formato B/);
-  assert.match(b.body.text, /Mensalidade$/);
+  // C e D: marcados como serviço hospedado.
+  for (const relay of relays.slice(1)) {
+    const biz = bizOf(relay);
+    assert.equal(biz.attrs.actual_actors, '2');
+    assert.equal(biz.attrs.host_storage, '2');
+    assert.match(biz.attrs.privacy_mode_ts, /^\d+$/);
+    assert.equal(biz.content[1].attrs.source_type, 'third_party');
+    assert.deepEqual(flowOf(relay), { v: '9', name: 'mixed' });
+  }
+  const codeA = JSON.parse(a.interactiveMessage.nativeFlowMessage.buttons[0].buttonParamsJson).copy_code;
+  const codeC = JSON.parse(c.interactiveMessage.nativeFlowMessage.buttons[0].buttonParamsJson).copy_code;
+  const button = d.buttonsMessage.buttons[0];
+  assert.equal(button.type, proto.Message.ButtonsMessage.Button.Type.NATIVE_FLOW);
+  assert.equal(button.nativeFlowInfo.name, 'cta_copy');
+  assert.equal(button.buttonText.displayText, 'Copiar código Pix');
+  assert.equal(d.buttonsMessage.headerType, proto.Message.ButtonsMessage.HeaderType.EMPTY);
+  const codeD = JSON.parse(button.nativeFlowInfo.paramsJson).copy_code;
+  assert.equal(new Set([codeA, codeC, codeD]).size, 1, 'o mesmo código em todos');
+  assert.match(a.interactiveMessage.body.text, /^\*Teste formato A/);
+  assert.match(c.interactiveMessage.body.text, /^\*Teste formato C/);
+  assert.match(d.buttonsMessage.contentText, /^\*Teste formato D[\s\S]*Mensalidade$/);
   // Não agenda a reserva em texto nem mexe na lista.
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(manager.pixFallbacks.size, 0);
   assert.equal(existsSync(join(sessionsDir, 'test', 'pix-texto.json')), false);
 });
 
-test('um formato recusado não impede o outro', async () => {
+test('um formato recusado não impede os outros', async () => {
   const { manager, session } = fixture();
   let call = 0;
   session.socket.waitForMessage = async () =>
-    (++call === 1 ? { tag: 'ack', attrs: { class: 'message', error: '479' } } : { tag: 'ack', attrs: { class: 'message' } });
+    (++call === 2 ? { tag: 'ack', attrs: { class: 'message', error: '405' } } : { tag: 'ack', attrs: { class: 'message' } });
   const result = await manager.sendPixFormatTest('test', '11988888888', payment);
-  assert.deepEqual(result.results.map(item => item.ok), [false, true]);
-  assert.match(result.results[0].error, /479/);
+  assert.deepEqual(result.results.map(item => item.ok), [true, false, true]);
+  assert.match(result.results[1].error, /405/);
 });
 
 test('a cobrança normal continua no formato atual', async () => {
   const { manager, relays } = fixture();
   await manager.sendPixPayment('test', '11988888888', payment);
+  assert.deepEqual(bizOf(relays[0]).attrs, {});
   assert.deepEqual(flowOf(relays[0]), { v: '9', name: 'mixed' });
   manager.shutdown?.();
 });
@@ -87,5 +106,5 @@ test('rota do teste exige token e número', async t => {
   assert.equal(relays.length, 0);
   const response = await request(payload);
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).results.length, 2);
+  assert.equal((await response.json()).results.length, 3);
 });

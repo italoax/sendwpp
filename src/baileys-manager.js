@@ -12,6 +12,7 @@ import {
   makeWASocket,
   fetchLatestWaWebVersion,
   jidNormalizedUser,
+  proto,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import { brazilJidCandidates, normalizeBrazilPhone, resolveSessionName, toJid } from "./utils.js";
@@ -158,36 +159,59 @@ export const SHUTTING_DOWN_MESSAGE = "Serviço do WhatsApp reiniciando. Tente no
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Formatos da mensagem com o botão "Copiar código Pix". Alguns celulares
-// confirmam a entrega (✓✓) mas não mostram nada; o teste manda os dois para
-// ver qual aparece. A mensagem é a mesma: muda só o nó <biz> que vai junto.
+// confirmam a entrega (✓✓) mas não mostram nada; o teste manda cada formato
+// para ver qual aparece.
+// - atual: botão interativo com o fluxo genérico "mixed".
+// - hospedado / botoesHospedado: marcam a mensagem como vinda de um serviço
+//   hospedado da Meta, como o Baileys 7.2 faz com botões e listas (os apps só
+//   mostram esses formatos vindos de empresa hospedada). Quem recebe pode ver
+//   o aviso "esta empresa usa um serviço seguro da Meta".
+// O formato com o nome "cta_copy" (igual ao WhatsApp Web) foi recusado pelo
+// servidor (405) e saiu do teste.
 export const PIX_BUTTON_FORMATS = {
   atual: 'formato A (atual)',
-  whatsappWeb: 'formato B (igual ao WhatsApp Web)',
+  hospedado: 'formato C (botão, serviço hospedado)',
+  botoesHospedado: 'formato D (mensagem de botões, serviço hospedado)',
 };
 
-// O nome do fluxo no <biz> diz a quem recebe que tipo de botão esperar. O
-// WhatsApp Web usa o nome do primeiro botão ("cta_copy"); "mixed" é o nome
-// genérico, que o Baileys 7.2 diz servir só para botões que o Web não conhece.
-// Quem recebe descarta botões cujo nome não confere.
+const mixedFlow = () => ({
+  tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
+  content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
+});
+
 export function pixBizNode(format) {
-  const flow = { atual: { v: '9', name: 'mixed' }, whatsappWeb: { name: 'cta_copy' } }[format];
-  if (!flow) throw new HttpError(400, 'Formato de botão Pix desconhecido.');
-  return {
-    tag: 'biz', attrs: {},
-    content: [{
-      tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
-      content: [{ tag: 'native_flow', attrs: flow }],
-    }],
-  };
+  if (format === 'atual') return { tag: 'biz', attrs: {}, content: [mixedFlow()] };
+  if (format === 'hospedado' || format === 'botoesHospedado')
+    return {
+      tag: 'biz',
+      attrs: { actual_actors: '2', host_storage: '2', privacy_mode_ts: String(Math.floor(Date.now() / 1000)) },
+      content: [mixedFlow(), { tag: 'quality_control', attrs: { source_type: 'third_party' } }],
+    };
+  throw new HttpError(400, 'Formato de botão Pix desconhecido.');
 }
 
-export function pixButtonContent(body, parameters) {
+export function pixButtonContent(body, parameters, format = 'atual') {
+  const paramsJson = JSON.stringify(parameters);
+  if (format === 'botoesHospedado')
+    return {
+      buttonsMessage: {
+        contentText: body,
+        // Sem headerType o WhatsApp Web não mostra a mensagem de botões.
+        headerType: proto.Message.ButtonsMessage.HeaderType.EMPTY,
+        buttons: [{
+          buttonId: 'pix',
+          buttonText: { displayText: parameters.display_text },
+          type: proto.Message.ButtonsMessage.Button.Type.NATIVE_FLOW,
+          nativeFlowInfo: { name: 'cta_copy', paramsJson },
+        }],
+      },
+    };
   return {
     interactiveMessage: {
       body: { text: body },
       nativeFlowMessage: {
         // Copia o BR Code completo com valor, sem um resumo de pedido.
-        buttons: [{ name: 'cta_copy', buttonParamsJson: JSON.stringify(parameters) }],
+        buttons: [{ name: 'cta_copy', buttonParamsJson: paramsJson }],
         messageParamsJson: '{}',
         messageVersion: 1,
       },
@@ -522,7 +546,7 @@ export class BaileysSessionManager {
   // PIX_BUTTON_FORMATS e devolve o id quando o servidor do WhatsApp confirma.
   async relayPixButton(socket, session, jid, body, parameters, format) {
     const bizNode = pixBizNode(format);
-    const content = pixButtonContent(body, parameters);
+    const content = pixButtonContent(body, parameters, format);
     const message = generateWAMessageFromContent(jid, content,
       { userJid: socket.user.id, messageId: generateMessageIDV2(socket.user.id) });
     // Salva antes de enviar para atender pedidos de reenvio do destinatário.
