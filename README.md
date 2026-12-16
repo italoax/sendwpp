@@ -65,6 +65,7 @@ npm test         # node --test  (todos os arquivos em test/)
 | `SESSION_NAME` / `WA_SESSION_NAME_DEFAULT` | `default` | Sessão usada quando a requisição não informa uma. |
 | `WA_DEFAULT_COUNTRY` | `55` | DDI usado quando o número vem sem ele. |
 | `DELIVERY_WEBHOOK_URL` | — | Endereço do gestor que recebe os avisos de entrega (`/webhook/whatsapp/delivery`). Vazio desliga o repasse. |
+| `INCOMING_WEBHOOK_URL` | derivado | Endereço do gestor que recebe as mensagens de texto dos clientes, para a resposta automática. Vazio usa o de `DELIVERY_WEBHOOK_URL` trocando `/delivery` por `/incoming`; `off` desliga. Só repassa conversas individuais, textos de até 200 caracteres e mensagens dos últimos 5 minutos. |
 | `PIX_BUTTON_FORMAT` | `botoesSimples` | Formato do botão Pix: `botoesSimples` (padrão), `botoesSoQualidade`, `botoesSemQualidade`, `botoesHospedado`, `hospedado` ou `atual`. Ver [6.3](#63-cobrança-pix). |
 | `PIX_MERCHANT_CITY` | `NAO INFORMADO` | Cidade gravada no código Pix, quando o gestor não envia. |
 | `MEDIA_ALLOW_PRIVATE_NETWORK` | — | `1` permite baixar mídia de endereços internos. **Não use em produção.** |

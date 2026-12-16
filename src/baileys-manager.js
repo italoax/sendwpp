@@ -19,6 +19,7 @@ import { brazilJidCandidates, normalizeBrazilPhone, resolveSessionName, toJid } 
 import { downloadBuffer } from "./media-download.js";
 import { pixPaymentParameters } from './pix-payment.js';
 import { sendWithConfirmation } from './send-confirmation.js';
+import { incomingEvents, incomingWebhookUrl } from './incoming.js';
 import { HttpError } from './http-error.js';
 export { downloadBuffer } from "./media-download.js";
 
@@ -254,6 +255,10 @@ export class BaileysSessionManager {
     this.defaultSession = options.defaultSession || "default";
     this.deliveryWebhookUrl = String(options.deliveryWebhookUrl || "").trim();
     this.deliveryWebhookToken = String(options.deliveryWebhookToken || "").trim();
+    // "off" desliga o repasse das mensagens recebidas (resposta automática).
+    this.incomingWebhookUrl = String(options.incomingWebhookUrl || "").trim().toLowerCase() === "off"
+      ? ""
+      : incomingWebhookUrl(options.incomingWebhookUrl, this.deliveryWebhookUrl);
     this.sessions = new Map();
     // Fila de envio por sessão: um envio de cada vez, com intervalo aleatório
     // entre eles. Rajadas de mensagens são um dos motivos de banimento.
@@ -283,12 +288,26 @@ export class BaileysSessionManager {
         update: { status: Number(event.update.status) },
       }));
     if (!events.length) return;
+    await this.postToGestor(this.deliveryWebhookUrl, session, events, "confirmação de entrega");
+  }
 
+  // Repassa ao gestor as mensagens de texto dos clientes (resposta automática).
+  async forwardIncomingMessages(session, socket, messages) {
+    if (!this.incomingWebhookUrl || !this.deliveryWebhookToken) return;
+    const lidMapping = socket?.signalRepository?.lidMapping;
+    const events = await incomingEvents(messages, {
+      lidToPn: async (lid) => (lidMapping ? lidMapping.getPNForLID(lid) : null),
+    });
+    if (!events.length) return;
+    await this.postToGestor(this.incomingWebhookUrl, session, events, "mensagem recebida");
+  }
+
+  async postToGestor(url, session, events, label) {
     for (let offset = 0; offset < events.length; offset += 100) {
       const batch = events.slice(offset, offset + 100);
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const response = await fetch(this.deliveryWebhookUrl, {
+          const response = await fetch(url, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -299,13 +318,13 @@ export class BaileysSessionManager {
           });
           const result = await response.json().catch(() => null);
           if (!response.ok || result?.ok !== true || result.processed < batch.length)
-            throw new Error(`Confirmação rejeitada (HTTP ${response.status})`);
+            throw new Error(`Gestor recusou (HTTP ${response.status})`);
           break;
         } catch (error) {
           if (attempt === 2) {
             logger.warn(
               { session: session.name, error: error?.message || String(error) },
-              "Falha ao encaminhar confirmação de entrega ao Gestor",
+              `Falha ao encaminhar ${label} ao Gestor`,
             );
             break;
           }
@@ -964,10 +983,14 @@ export class BaileysSessionManager {
 
     // Memoriza toda mensagem (enviada e recebida) por id, pra o getMessage acima
     // conseguir reenviar quando o destinatario pedir retry (falha de descripto).
-    socket.ev.on("messages.upsert", ({ messages }) => {
+    socket.ev.on("messages.upsert", ({ messages, type }) => {
       for (const m of messages || []) {
         if (m?.key?.id && m.message) rememberMessage(session, m.key.id, m.message);
       }
+      // "notify" = mensagem nova; "append" vem de sincronização de histórico.
+      if (type === "notify" && session.socket === socket)
+        void this.forwardIncomingMessages(session, socket, messages).catch((error) =>
+          logger.warn({ session: session.name, error: errorMessage(error) }, "Falha ao ler mensagem recebida"));
     });
     socket.ev.on("messages.update", (updates) => {
       if (session.socket !== socket) return;

@@ -33,6 +33,7 @@ const manager = new BaileysSessionManager({
   defaultCountry: process.env.WA_DEFAULT_COUNTRY || "55",
   defaultSession: process.env.SESSION_NAME || process.env.WA_SESSION_NAME_DEFAULT || "default",
   deliveryWebhookUrl: process.env.DELIVERY_WEBHOOK_URL || "",
+  incomingWebhookUrl: process.env.INCOMING_WEBHOOK_URL || "",
   deliveryWebhookToken: apiToken,
 });
 
