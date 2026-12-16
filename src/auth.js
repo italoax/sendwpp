@@ -1,13 +1,18 @@
 import { timingSafeEqual } from "node:crypto";
 import { unavailablePage } from "./unavailable-page.js";
 
-export function requireToken(expectedToken, { environment = process.env.NODE_ENV } = {}) {
+export function requireToken(expectedToken, {
+  environment = process.env.NODE_ENV,
+  allowNoToken = process.env.ALLOW_NO_TOKEN === "1",
+} = {}) {
   expectedToken = String(expectedToken ?? "").trim();
-  if (!expectedToken && environment === "production") {
-    throw new Error("Configure API_TOKEN antes de iniciar a API em produção.");
+  // Sem token a API fica aberta para qualquer um. Por isso a regra é recusar
+  // iniciar, e só liberar com ALLOW_NO_TOKEN=1 fora de produção (dev local).
+  if (!expectedToken && (environment === "production" || !allowNoToken)) {
+    throw new Error("Configure API_TOKEN antes de iniciar a API.");
   }
   if (!expectedToken) {
-    console.warn("[whatsapp-api] API_TOKEN vazio — autenticação desativada (USE SÓ EM DEV).");
+    console.warn("[whatsapp-api] API_TOKEN vazio e ALLOW_NO_TOKEN=1 — autenticação desativada (USE SÓ EM DEV).");
   }
   return function tokenMiddleware(req, res, next) {
     if (!expectedToken) return next();

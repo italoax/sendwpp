@@ -11,6 +11,21 @@ test('production refuses missing or blank tokens at startup', () => {
   assert.equal(typeof requireToken('secret', { environment: 'production' }), 'function');
 });
 
+test('missing token is refused in any environment unless explicitly allowed', () => {
+  for (const environment of [undefined, '', 'development', 'test', 'staging']) {
+    assert.throws(() => requireToken('', { environment, allowNoToken: false }), /Configure API_TOKEN/);
+  }
+  // Mesmo com a liberação, produção continua exigindo o token.
+  assert.throws(() => requireToken('', { environment: 'production', allowNoToken: true }), /Configure API_TOKEN/);
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    assert.equal(typeof requireToken('', { environment: 'development', allowNoToken: true }), 'function');
+  } finally {
+    console.warn = warn;
+  }
+});
+
 test('protected routes reject invalid tokens and accept both supported headers', async t => {
   const app = createApp({ apiToken: 'secret', manager: { getState: () => ({ connected: true }) } });
   const server = createServer(app);
