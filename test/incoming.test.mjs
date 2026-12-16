@@ -16,6 +16,13 @@ test("repassa texto de conversa individual com o telefone", async () => {
   ]);
 });
 
+test("envia o nome do perfil quando existe", async () => {
+  const [event] = await incomingEvents([
+    { ...msg({ id: "N", remoteJid: "5561999998888@s.whatsapp.net" }, { conversation: "teste" }), pushName: " Bruno " },
+  ], { now });
+  assert.equal(event.pushName, "Bruno");
+});
+
 test("ignora grupo, status, próprias, antigas, longas e sem texto", async () => {
   const events = await incomingEvents([
     msg({ id: "G", remoteJid: "123@g.us" }, { conversation: "pix" }),

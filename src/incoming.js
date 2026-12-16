@@ -52,7 +52,9 @@ export async function incomingEvents(messages, { now = Date.now(), lidToPn } = {
     if (timestamp && now - timestamp > INCOMING_MAX_AGE_MS) continue;
     const phone = await incomingPhone(key, lidToPn);
     if (!/^\d{8,15}$/.test(phone)) continue;
-    events.push({ id: String(key.id), phone, text, timestamp: timestamp || now });
+    // Nome do perfil: usado na resposta a quem ainda não é cliente.
+    const pushName = String(message.pushName || "").trim().slice(0, 60);
+    events.push({ id: String(key.id), phone, text, timestamp: timestamp || now, ...(pushName ? { pushName } : {}) });
   }
   return events;
 }
