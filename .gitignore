@@ -7,3 +7,6 @@ sessions/
 gestor-whatsapp-api-deploy.tar
 gestor-whatsapp-api-deploy.zip
 npm-debug.log*
+
+# Auditoria de segurança: só no computador (repositório público)
+AUDITORIA.md
