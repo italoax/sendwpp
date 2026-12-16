@@ -146,6 +146,15 @@ export function createApp({ manager, apiToken }) {
     }));
   }));
 
+  // Teste do botão Pix: manda a mesma cobrança nos três formatos de botão.
+  app.post("/api/messages/send/pix-test", route(async (req, res) => {
+    const number = field(req.body, FIELDS.number);
+    if (!number) return badRequest(res, "Informe number.");
+    res.json(await manager.sendPixFormatTest(field(req.body, FIELDS.session), number, {
+      amount: req.body.amount, body: req.body.body, pix: req.body.pix,
+    }));
+  }));
+
   app.post("/api/messages/send/media", route(async (req, res) => {
     const number = field(req.body, FIELDS.number);
     const mediaUrl = field(req.body, FIELDS.mediaUrl);

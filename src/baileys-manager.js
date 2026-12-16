@@ -157,6 +157,51 @@ const MAX_NUMBERS_PER_CHECK = 100;
 export const SHUTTING_DOWN_MESSAGE = "Serviço do WhatsApp reiniciando. Tente novamente em instantes.";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Formatos da mensagem com o botão "Copiar código Pix". O WhatsApp às vezes
+// deixa de mostrar um formato em alguns aparelhos (o celular confirma a
+// entrega, mas não exibe nada); o teste manda todos para ver qual aparece.
+export const PIX_BUTTON_FORMATS = {
+  atual: 'formato A (atual)',
+  cabecalho: 'formato B (com cabeçalho)',
+  visualizacao: 'formato C (envelope de visualização)',
+};
+
+const PIX_BIZ_NODE = {
+  tag: 'biz', attrs: {},
+  content: [{
+    tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
+    content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
+  }],
+};
+
+export function pixButtonContent(format, body, parameters) {
+  const nativeFlowMessage = {
+    // Copia o BR Code completo com valor, sem um resumo de pedido.
+    buttons: [{ name: 'cta_copy', buttonParamsJson: JSON.stringify(parameters) }],
+    messageParamsJson: '{}',
+    messageVersion: 1,
+  };
+  if (format === 'atual')
+    return { interactiveMessage: { body: { text: body }, nativeFlowMessage } };
+  const interactiveMessage = {
+    header: { title: '', subtitle: '', hasMediaAttachment: false },
+    body: { text: body },
+    footer: { text: 'Toque no botão para copiar o código Pix' },
+    nativeFlowMessage,
+  };
+  if (format === 'cabecalho') return { interactiveMessage };
+  if (format === 'visualizacao')
+    return {
+      viewOnceMessage: {
+        message: {
+          messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+          interactiveMessage,
+        },
+      },
+    };
+  throw new HttpError(400, 'Formato de botão Pix desconhecido.');
+}
+
 export class BaileysSessionManager {
   constructor(options = {}) {
     this.sessionsDir = options.sessionsDir || path.resolve(process.cwd(), "sessions");
@@ -178,6 +223,8 @@ export class BaileysSessionManager {
     this.pixFallbackDelayMs = options.pixFallbackDelayMs ??
       Number(process.env.PIX_FALLBACK_DELAY_MS ?? 5 * 60_000);
     this.pixFallbacks = new Map();
+    // Pausa entre os formatos do teste do botão, para chegarem em ordem.
+    this.pixTestPauseMs = options.pixTestPauseMs ?? 3_000;
     // Reservas já enviadas, por id da mensagem com botão: se o botão chegar
     // depois, o cliente só estava sem internet e volta a receber o botão.
     this.pixFallbackSent = new Map();
@@ -471,42 +518,62 @@ export class BaileysSessionManager {
     // Cliente que já não recebeu o botão: vai direto em texto, sem esperar a reserva.
     if (this.isPixTextOnly(session.name, jid))
       return this.relayPixAsText(socket, session, jid, body, parameters.copy_code, referenceId);
-    const message = generateWAMessageFromContent(jid, {
-      interactiveMessage: {
-        body: { text: body },
-        nativeFlowMessage: {
-          // Copia o BR Code completo com valor, sem um resumo de pedido.
-          buttons: [{ name: 'cta_copy', buttonParamsJson: JSON.stringify(parameters) }],
-          messageParamsJson: '{}',
-          messageVersion: 1,
-        },
-      },
-    }, { userJid: socket.user.id, messageId: generateMessageIDV2(socket.user.id) });
+    const messageId = await this.relayPixButton(socket, session, jid, body, parameters, 'atual');
+    const fallbackScheduled = this.schedulePixFallback(
+      session.name, messageId, jid, body, parameters.copy_code);
+    // Confirmação de transporte; não representa pagamento nem exibição no celular.
+    return { ok: true, messageId, referenceId, accepted: true, confirmed: true, fallbackScheduled };
+  }
+
+  // Envia a cobrança com o botão "Copiar código Pix" num dos formatos de
+  // PIX_BUTTON_FORMATS e devolve o id quando o servidor do WhatsApp confirma.
+  async relayPixButton(socket, session, jid, body, parameters, format) {
+    const content = pixButtonContent(format, body, parameters);
+    const message = generateWAMessageFromContent(jid, content,
+      { userJid: socket.user.id, messageId: generateMessageIDV2(socket.user.id) });
     // Salva antes de enviar para atender pedidos de reenvio do destinatário.
     rememberMessage(session, message.key.id, message.message);
     const confirmation = socket.waitForMessage(message.key.id, 20_000)
       .then(node => ({ node }), error => ({ error }));
     await socket.relayMessage(jid, message.message, {
       messageId: message.key.id,
-      additionalNodes: [
-        {
-          tag: 'biz', attrs: {},
-          content: [{
-            tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
-            content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }],
-          }],
-        },
-      ],
+      additionalNodes: [PIX_BIZ_NODE],
     });
     const { node, error } = await confirmation;
     if (error || node?.tag !== 'ack' || node.attrs?.class !== 'message')
       throw new Error('O WhatsApp não confirmou o envio da cobrança. Confira a conversa antes de tentar novamente.');
     if (node.attrs?.error)
       throw new Error(`O WhatsApp recusou a cobrança Pix (código ${node.attrs.error}).`);
-    const fallbackScheduled = this.schedulePixFallback(
-      session.name, message.key.id, jid, body, parameters.copy_code);
-    // Confirmação de transporte; não representa pagamento nem exibição no celular.
-    return { ok: true, messageId: message.key.id, referenceId, accepted: true, confirmed: true, fallbackScheduled };
+    return message.key.id;
+  }
+
+  // Teste: a mesma cobrança em cada formato de botão, uma depois da outra, para
+  // ver no celular do cliente qual aparece. Não entra na lista de Pix em texto
+  // nem agenda a reserva em texto.
+  async sendPixFormatTest(sessionName, number, payload) {
+    const { body, parameters, referenceId } = pixPaymentParameters(payload);
+    if (!/^\+?[\d().\s-]{10,24}$/.test(String(number ?? ''))) {
+      throw new HttpError(400, 'Informe o telefone do destinatário com DDD.');
+    }
+    await this.requireConnectedSocket(sessionName);
+    return this.enqueueSend(sessionName, async () => {
+      const socket = await this.requireConnectedSocket(sessionName);
+      const session = this.getOrCreateState(sessionName);
+      const jid = await this.resolveJid(socket, number);
+      const results = [];
+      for (const [index, format] of Object.keys(PIX_BUTTON_FORMATS).entries()) {
+        if (index) await sleep(this.pixTestPauseMs);
+        const label = `Teste ${PIX_BUTTON_FORMATS[format]}`;
+        try {
+          const messageId = await this.relayPixButton(
+            socket, session, jid, `*${label}*\n\n${body}`, parameters, format);
+          results.push({ format, label, ok: true, messageId });
+        } catch (error) {
+          results.push({ format, label, ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return { ok: results.some(item => item.ok), referenceId, jid, results };
+    });
   }
 
   // Texto da cobrança e, em seguida, o código sozinho (o cliente segura o dedo
