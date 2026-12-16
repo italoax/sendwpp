@@ -14,7 +14,7 @@ import {
   jidNormalizedUser,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
-import { normalizeBrazilPhone, resolveSessionName, toJid } from "./utils.js";
+import { brazilJidCandidates, normalizeBrazilPhone, resolveSessionName, toJid } from "./utils.js";
 import { downloadBuffer } from "./media-download.js";
 import { pixPaymentParameters } from './pix-payment.js';
 import { sendWithConfirmation } from './send-confirmation.js';
@@ -94,6 +94,35 @@ function rememberMessage(session, id, message) {
     const oldest = store.keys().next().value;
     store.delete(oldest);
   }
+}
+
+// Consulta o JID canônico no WhatsApp, testando também a forma com/sem o nono
+// dígito. No Baileys 7, onWhatsApp OMITE os números inexistentes: lista vazia
+// quer dizer "sem WhatsApp". Antes esse caso caía num envio às cegas para o
+// número digitado; o servidor aceitava (um tique) e a mensagem nunca chegava.
+// exists: true/false, ou null quando a própria consulta falhou (rede/sessão).
+export async function lookupJid(socket, jid) {
+  const cacheKey = `${socket.user?.id || "session"}:${jid}`;
+  const cached = jidCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now())
+    return { jid: cached.naoExiste ? jid : cached.jid, exists: !cached.naoExiste };
+  let results;
+  try {
+    results = await socket.onWhatsApp(...brazilJidCandidates(jid));
+  } catch {
+    return { jid, exists: null };
+  }
+  if (!Array.isArray(results)) return { jid, exists: null };
+  const hits = results.filter((item) => item?.exists && typeof item.jid === "string");
+  // Se as duas formas existirem (contas diferentes), vale o número informado.
+  const hit = hits.find((item) => item.jid === jid) || hits[0];
+  if (hit) {
+    jidCache.set(cacheKey, { jid: hit.jid, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
+    return { jid: hit.jid, exists: true };
+  }
+  // Negativa vai pro cache por 1h: o número pode passar a ter WhatsApp depois.
+  jidCache.set(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
+  return { jid, exists: false };
 }
 
 export class BaileysSessionManager {
@@ -525,32 +554,10 @@ export class BaileysSessionManager {
   async resolveJid(socket, number) {
     const jid = toJid(number, this.defaultCountry);
     if (jid.endsWith("@g.us")) return jid; // grupos não passam por onWhatsApp
-
-    const cacheKey = `${socket.user?.id || "session"}:${jid}`;
-    const cached = jidCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      if (cached.naoExiste) throw new Error(`Número sem WhatsApp: ${number}`);
-      return cached.jid;
-    }
-
-    try {
-      const results = await socket.onWhatsApp(jid);
-      const hit = Array.isArray(results) ? results.find((item) => item?.exists) : null;
-      if (hit?.jid) {
-        jidCache.set(cacheKey, { jid: hit.jid, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
-        return hit.jid;
-      }
-      if (Array.isArray(results) && results.length > 0) {
-        // Negativa também vai pro cache (TTL menor: 1h) — número pode passar a
-        // ter WhatsApp depois, não queremos negar pra sempre.
-        jidCache.set(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
-        throw new Error(`Número sem WhatsApp: ${number}`);
-      }
-    } catch (error) {
-      // Se a checagem em si falhar (rede/sessão), segue com o JID montado.
-      if (error instanceof Error && error.message.startsWith("Número sem WhatsApp")) throw error;
-    }
-    return jid;
+    // Se a checagem em si falhar (rede/sessão), segue com o JID montado.
+    const found = await lookupJid(socket, jid);
+    if (found.exists === false) throw new Error(`Número sem WhatsApp: ${number}`);
+    return found.jid;
   }
 
   // Checa em lote se cada número tem WhatsApp (via onWhatsApp), reaproveitando o
@@ -568,25 +575,9 @@ export class BaileysSessionManager {
         continue;
       }
       const jid = toJid(number, this.defaultCountry);
-      const cacheKey = `${socket.user?.id || "session"}:${jid}`;
-      const cached = jidCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        out.push({ number, exists: !cached.naoExiste, jid: cached.naoExiste ? "" : cached.jid });
-        continue;
-      }
-      try {
-        const results = await socket.onWhatsApp(jid);
-        const hit = Array.isArray(results) ? results.find((item) => item?.exists) : null;
-        if (hit?.jid) {
-          jidCache.set(cacheKey, { jid: hit.jid, naoExiste: false, expiresAt: Date.now() + JID_CACHE_TTL_MS });
-          out.push({ number, exists: true, jid: hit.jid });
-        } else {
-          jidCache.set(cacheKey, { jid, naoExiste: true, expiresAt: Date.now() + 60 * 60 * 1000 });
-          out.push({ number, exists: false, jid: "" });
-        }
-      } catch {
-        out.push({ number, exists: true, jid, incerto: true });
-      }
+      const found = await lookupJid(socket, jid);
+      if (found.exists === null) out.push({ number, exists: true, jid, incerto: true });
+      else out.push({ number, exists: found.exists, jid: found.exists ? found.jid : "" });
     }
     return out;
   }
