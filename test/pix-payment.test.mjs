@@ -282,3 +282,31 @@ test('rotas listam e removem clientes do Pix em texto, com token', async t => {
   assert.deepEqual((await removed.json()).numbers, []);
   assert.equal(manager.isPixTextOnly('test', '5511888888888@s.whatsapp.net'), false);
 });
+
+test('inclusão manual aceita telefone e reconhece o número com ou sem o nono dígito', async () => {
+  const { manager, relays, texts } = fallbackFixture();
+  // O WhatsApp devolve o JID sem o 9; o admin digitou com o 9.
+  manager.resolveJid = async () => '553199998888@s.whatsapp.net';
+  assert.deepEqual(manager.addPixTextOnly('test', '(31) 99999-8888'), ['5531999998888@s.whatsapp.net']);
+  assert.throws(() => manager.addPixTextOnly('test', 'abc'), { statusCode: 400 });
+  const result = await manager.sendPixPayment('test', '31999998888', payment);
+  assert.equal(result.textOnly, true);
+  assert.equal(relays.length, 0);
+  assert.equal(texts.length, 2);
+  // Apagar pela outra forma também tira da lista.
+  assert.deepEqual(manager.removePixTextOnly('test', '553199998888@s.whatsapp.net'), []);
+});
+
+test('rota de inclusão manual exige número válido', async t => {
+  const { manager } = fallbackFixture();
+  const server = createServer(createApp({ manager, apiToken: 'test-token' }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' };
+  const post = body => fetch(`${base}/session/pix-text/test/add`, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal((await post({})).status, 400);
+  assert.equal((await post({ number: 'abc' })).status, 400);
+  const ok = await post({ number: '11 98888-7777' });
+  assert.deepEqual((await ok.json()).numbers, ['5511988887777@s.whatsapp.net']);
+});

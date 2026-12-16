@@ -108,6 +108,13 @@ export function createApp({ manager, apiToken }) {
     res.json({ ok: true, session: req.params.session, numbers: manager.listPixTextOnly(req.params.session) });
   }));
 
+  // Inclusão manual (telefone com DDD ou jid).
+  app.post("/session/pix-text/:session/add", route(async (req, res) => {
+    const number = field(req.body, ["number", "jid", "telefone"]);
+    if (!number) return badRequest(res, "Informe o número de WhatsApp com DDD.");
+    res.json({ ok: true, session: req.params.session, numbers: manager.addPixTextOnly(req.params.session, number) });
+  }));
+
   // Devolve o cliente ao envio com botão.
   app.post("/session/pix-text/:session/remove", route(async (req, res) => {
     const jid = field(req.body, ["jid", "number"]);

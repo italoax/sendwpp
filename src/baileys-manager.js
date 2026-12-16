@@ -629,15 +629,31 @@ export class BaileysSessionManager {
     return this.listPixTextOnly(sessionName);
   }
 
+  // Inclusão manual pelo gestor: aceita telefone ou jid.
+  addPixTextOnly(sessionName, number) {
+    const value = String(number ?? "").trim();
+    const jid = value.includes("@") ? value : toJid(value, this.defaultCountry);
+    if (!/^\d{10,15}@s\.whatsapp\.net$/.test(jid) && !/^\d+@lid$/.test(jid)) {
+      throw new HttpError(400, "Número de WhatsApp inválido. Informe com DDD.");
+    }
+    this.setPixTextOnly(sessionName, jid, true);
+    return this.listPixTextOnly(sessionName);
+  }
+
+  // O mesmo celular pode estar com ou sem o nono dígito (digitado à mão ou como
+  // o WhatsApp devolve): qualquer uma das formas conta.
   isPixTextOnly(sessionName, jid) {
-    return this.pixTextOnlySet(sessionName).has(String(jid));
+    const set = this.pixTextOnlySet(sessionName);
+    return brazilJidCandidates(String(jid)).some((candidate) => set.has(candidate));
   }
 
   setPixTextOnly(sessionName, jid, value) {
     const set = this.pixTextOnlySet(sessionName);
-    if (set.has(String(jid)) === Boolean(value)) return;
+    const variants = brazilJidCandidates(String(jid));
+    const present = variants.filter((candidate) => set.has(candidate));
+    if (value ? present.length > 0 : present.length === 0) return;
     if (value) set.add(String(jid));
-    else set.delete(String(jid));
+    else for (const candidate of present) set.delete(candidate);
     const name = this.getOrCreateState(sessionName).name;
     try {
       fs.mkdirSync(path.join(this.sessionsDir, name), { recursive: true });
