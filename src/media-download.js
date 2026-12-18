@@ -4,6 +4,8 @@ import { HttpError } from "./http-error.js";
 
 const MAX_MEDIA_BYTES = 32 * 1024 * 1024;
 const MEDIA_TIMEOUT_MS = 30_000;
+// Limite do WhatsApp para vídeos; o gestor aceita o mesmo.
+export const VIDEO_DOWNLOAD = { maxBytes: 64 * 1024 * 1024, timeoutMs: 120_000 };
 const MAX_REDIRECTS = 5;
 
 // Endereços que não são a internet pública: a própria máquina, a rede interna

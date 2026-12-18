@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import qrcode from "qrcode";
 import mime from "mime-types";
@@ -11,12 +12,14 @@ import {
   generateMessageIDV2,
   makeWASocket,
   fetchLatestWaWebVersion,
+  prepareWAMessageMedia,
   jidNormalizedUser,
   proto,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import { brazilJidCandidates, normalizeBrazilPhone, resolveSessionName, toJid } from "./utils.js";
-import { downloadBuffer } from "./media-download.js";
+import { downloadBuffer, VIDEO_DOWNLOAD } from "./media-download.js";
+import { createVideoCache, videoFilePath } from "./video-cache.js";
 import { pixPaymentParameters } from './pix-payment.js';
 import { sendWithConfirmation } from './send-confirmation.js';
 import { incomingEvents, incomingWebhookUrl } from './incoming.js';
@@ -770,8 +773,44 @@ export class BaileysSessionManager {
     return { ok: true, confirmed: true, messageId };
   }
 
+  // Baixa o vídeo e o sobe ao WhatsApp antes de entrar na fila: um vídeo longo
+  // não segura as outras mensagens, e uma falha aqui ainda não enviou nada.
+  // Devolve o caminho que identifica o vídeo no cache da sessão.
+  async prepareVideo(sessionName, mediaUrl, { download = downloadBuffer, prepare = prepareWAMessageMedia } = {}) {
+    const session = this.getOrCreateState(sessionName);
+    const filePath = videoFilePath(session.name, mediaUrl);
+    if (session.videoCache.has(`video:${filePath}`)) return filePath;
+    // Dois envios do mesmo vídeo ao mesmo tempo dividem um único upload.
+    let upload = session.videoUploads.get(filePath);
+    if (!upload) {
+      upload = (async () => {
+        const { buffer } = await download(mediaUrl, VIDEO_DOWNLOAD);
+        const socket = await this.requireConnectedSocket(sessionName);
+        try {
+          await writeFile(filePath, buffer, { mode: 0o600 });
+          await prepare({ video: { url: filePath }, mimetype: "video/mp4" }, {
+            upload: socket.waUploadToServer,
+            mediaCache: session.videoCache,
+            logger,
+          });
+        } catch (error) {
+          throw new HttpError(502, `Falha ao enviar o vídeo ao WhatsApp: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          await unlink(filePath).catch(() => {});
+        }
+      })().finally(() => session.videoUploads.delete(filePath));
+      session.videoUploads.set(filePath, upload);
+    }
+    await upload;
+    return filePath;
+  }
+
   async sendMedia(sessionName, number, mediaUrl, caption = "", kind = "image", fileName = "") {
     await this.requireConnectedSocket(sessionName);
+    if (String(kind).toLowerCase() === "video" && /^https?:/i.test(String(mediaUrl))) {
+      const url = await this.prepareVideo(sessionName, mediaUrl);
+      return this.enqueueMedia(sessionName, number, { video: { url }, mimetype: "video/mp4", caption }, caption);
+    }
     // Download e miniatura acontecem fora da fila: só o envio em si espera a vez.
     const { buffer, contentType } = await downloadBuffer(mediaUrl);
     const mimetype = contentType || mime.lookup(String(mediaUrl).split("?")[0]) || "application/octet-stream";
@@ -781,6 +820,10 @@ export class BaileysSessionManager {
       const thumb = await gerarThumbnailPdf(buffer);
       if (thumb) payload.jpegThumbnail = thumb;
     }
+    return this.enqueueMedia(sessionName, number, payload, caption);
+  }
+
+  async enqueueMedia(sessionName, number, payload, caption) {
     return this.enqueueSend(sessionName, async () => {
       const socket = await this.requireConnectedSocket(sessionName);
       const session = this.getOrCreateState(sessionName);
@@ -852,6 +895,8 @@ export class BaileysSessionManager {
         rejectCalls: this.loadRejectCalls(name),
         statusContacts: this.loadStatusContacts(name),
         credsWrites: new Set(),
+        videoCache: createVideoCache(),
+        videoUploads: new Map(),
       });
     }
     return this.sessions.get(name);
@@ -951,6 +996,8 @@ export class BaileysSessionManager {
       // Não força "online" ao conectar — quem olha o chip vê "visto por último",
       // comportamento de chip humano que abre o app só pra mandar mensagem.
       markOnlineOnConnect: false,
+      // Reaproveita o vídeo já enviado ao WhatsApp (ver prepareVideo).
+      mediaCache: session.videoCache,
       // Gera a prévia rica de links (card com imagem do site) nas mensagens de
       // texto que contêm uma URL — usa a OG image/título do site. Requer a lib
       // link-preview-js instalada (dependência declarada). "true" sobe a imagem
