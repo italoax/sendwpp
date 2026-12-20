@@ -43,6 +43,22 @@ function sendResult(res, result) {
 export function createApp({ manager, apiToken }) {
   const app = express();
   app.locals.draining = false;
+  // Não anuncia o framework nas respostas.
+  app.disable("x-powered-by");
+  // As respostas levam QR Code e código de pareamento: nada pode ficar em cache.
+  app.use((_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  });
+
+  // Health check — minimalista, não revela nome de serviço. Scanner que bata
+  // aqui sem token só vê "ok:true" e não consegue identificar o que está rodando.
+  app.get("/health", (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Antes de ler o corpo: quem não tem o token não gasta memória do servidor.
+  app.use(requireToken(apiToken));
 
   // 8mb cobre imagem/áudio/doc do WhatsApp (limites do próprio WA: imagem 16mb,
   // áudio 16mb, mas o caminho normal é < 8mb). Antes 20mb permitia DoS trivial.
@@ -53,14 +69,6 @@ export function createApp({ manager, apiToken }) {
     req.body ??= {};
     next();
   });
-
-  // Health check — minimalista, não revela nome de serviço. Scanner que bata
-  // aqui sem token só vê "ok:true" e não consegue identificar o que está rodando.
-  app.get("/health", (_req, res) => {
-    res.json({ ok: true });
-  });
-
-  app.use(requireToken(apiToken));
 
   // Durante o encerramento (deploy), recusa trabalho novo: nada é enviado, e o
   // gestor tenta de novo quando a nova versão subir.
@@ -176,7 +184,22 @@ export function createApp({ manager, apiToken }) {
     res.json(await manager.deleteStatus(session, messageId, { key, recipients, ownerJid }));
   }));
 
+  // Falhas fora das rotas (corpo inválido ou grande demais). Sem isto, o Express
+  // devolve uma página com detalhes internos e grava o corpo recebido no log.
+  app.use((error, _req, res, next) => {
+    if (res.headersSent) return next(error);
+    // Endereço malformado chega do Express só com "status", sem "statusCode".
+    const status = httpStatusOf({ statusCode: error?.statusCode ?? error?.status });
+    if (status >= 500) console.error("[whatsapp-api] Erro inesperado na requisição:", errorMessage(error));
+    res.status(status).json({ ok: false, error: requestErrorMessage(status) });
+  });
+
   return app;
+}
+
+function requestErrorMessage(status) {
+  if (status === 413) return "O corpo da requisição passa do limite de 8 MB.";
+  return status < 500 ? "Requisição inválida. Confira o formato dos dados enviados." : "Erro interno.";
 }
 
 function errorMessage(error) {

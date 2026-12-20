@@ -19,8 +19,10 @@ for (const [address, prefix] of [
   ["224.0.0.0", 4], ["240.0.0.0", 4],
 ]) privateNetworks.addSubnet(address, prefix, "ipv4");
 for (const [address, prefix] of [
-  ["::", 128], ["::1", 128], ["64:ff9b:1::", 48], ["100::", 64], ["2001:db8::", 32],
-  ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
+  ["::", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001:db8::", 32], ["3fff::", 20],
+  ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+  // Formatos que embutem um IPv4 (tradução, NAT64 e 6to4) e levariam à rede interna.
+  ["::ffff:0:0:0", 96], ["64:ff9b::", 96], ["2002::", 16],
 ]) privateNetworks.addSubnet(address, prefix, "ipv6");
 
 export function isPrivateAddress(address) {
