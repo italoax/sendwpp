@@ -276,6 +276,9 @@ export class BaileysSessionManager {
     // Pausa entre os formatos do teste do botão, para chegarem em ordem.
     this.pixTestPauseMs = options.pixTestPauseMs ?? 3_000;
     this.shuttingDown = false;
+    // Trocados nos testes, para não abrir conexão com o WhatsApp.
+    this.makeSocket = options.makeSocket ?? makeWASocket;
+    this.fetchVersion = options.fetchVersion ?? fetchWhatsappVersion;
   }
 
   async forwardDeliveryUpdates(session, updates) {
@@ -426,21 +429,22 @@ export class BaileysSessionManager {
   async start(sessionName) {
     if (this.shuttingDown) throw new HttpError(503, SHUTTING_DOWN_MESSAGE);
     const session = this.getOrCreateState(sessionName);
-    if (session.socket && session.status === "conectado") return this.getState(session.name);
-    // QR Code ou código de pareamento já na tela: abrir outra conexão deixaria a
-    // primeira viva, e ela depois derrubaria a sessão ("aberta em outro lugar").
-    if (session.socket && (session.status === "qr" || session.status === "pairing"))
-      return this.getState(session.name);
     if (session.starting) {
       await session.starting;
       return this.getState(session.name);
     }
+    // Já conectado, conectando ou com QR Code/código na tela: abrir outra conexão
+    // deixaria a primeira viva, e uma derrubaria a outra ("aberta em outro
+    // lugar"). Se a conexão atual falhar, o evento de fechamento reconecta.
+    if (session.socket && session.status !== "erro") return this.getState(session.name);
+    this.closeSocket(session);
 
     if (session.reconnectTimer) {
       clearTimeout(session.reconnectTimer);
       session.reconnectTimer = null;
     }
     session.reconnectAttempts = 0;
+    session.replaced = false;
     session.status = "iniciando";
     session.lastError = "";
 
@@ -456,7 +460,7 @@ export class BaileysSessionManager {
       .finally(() => {
         if (session.connectionGeneration !== generation) return;
         session.starting = null;
-        if (session.status === "reconectando") this.scheduleReconnect(session);
+        if (session.status === "reconectando" && !session.socket) this.scheduleReconnect(session);
       });
 
     await session.starting;
@@ -477,6 +481,8 @@ export class BaileysSessionManager {
     } catch {
       // Sessão já caída — segue para encerrar e limpar mesmo assim.
     }
+    // Espera a gravação em andamento: apagar a pasta no meio dela falharia.
+    await Promise.allSettled([...session.credsWrites]);
     await this.stop(sessionName);
     this.clearCredentials(session);
     return this.getState(session.name);
@@ -489,8 +495,9 @@ export class BaileysSessionManager {
     if (!number || number.length < 10) {
       throw new HttpError(400, "Informe um número de telefone válido com DDD (ex.: 11999998888).");
     }
-    await this.stop(sessionName);
     const session = this.getOrCreateState(sessionName);
+    await Promise.allSettled([...session.credsWrites]);
+    await this.stop(sessionName);
     // Apaga creds antigas no disco. Sem isso, se a sessão já tinha sido pareada
     // antes, useMultiFileAuthState carrega state.creds.registered === true e o
     // bloco do requestPairingCode (em createSocket) é pulado — resposta volta sem
@@ -515,7 +522,7 @@ export class BaileysSessionManager {
       .finally(() => {
         if (session.connectionGeneration !== generation) return;
         session.starting = null;
-        if (session.status === "reconectando") this.scheduleReconnect(session);
+        if (session.status === "reconectando" && !session.socket) this.scheduleReconnect(session);
       });
 
     await session.starting;
@@ -530,16 +537,9 @@ export class BaileysSessionManager {
       session.reconnectTimer = null;
     }
     session.reconnectAttempts = 0;
-    const socket = session.socket;
-    session.socket = null;
-    try {
-      socket?.end?.(undefined);
-      socket?.ws?.close?.();
-    } catch {
-      // Ignora erros ao encerrar conexão antiga.
-    }
-    session.socket = null;
+    this.closeSocket(session);
     session.starting = null;
+    session.replaced = false;
     session.status = "desconectado";
     session.qr = "";
     session.qrImage = "";
@@ -547,6 +547,20 @@ export class BaileysSessionManager {
     session.pairingNumber = "";
     session.pairingCode = "";
     return this.getState(session.name);
+  }
+
+  // Solta a referência antes de fechar: os eventos do socket antigo passam a ser
+  // ignorados e não alteram o estado da sessão.
+  closeSocket(session) {
+    const socket = session.socket;
+    session.socket = null;
+    try {
+      // end() é assíncrono no Baileys: a falha dele também precisa de destino.
+      Promise.resolve(socket?.end?.(undefined)).catch(() => {});
+      socket?.ws?.close?.();
+    } catch {
+      // Ignora erros ao encerrar conexão antiga.
+    }
   }
 
   async sendText(sessionName, number, body) {
@@ -889,6 +903,8 @@ export class BaileysSessionManager {
         lastError: "",
         reconnectTimer: null,
         reconnectAttempts: 0,
+        // A sessão foi aberta em outro lugar: só volta quando o usuário reconectar.
+        replaced: false,
         usePairingCode: false,
         pairingNumber: "",
         pairingCode: "",
@@ -958,6 +974,10 @@ export class BaileysSessionManager {
     const session = this.getOrCreateState(sessionName);
     if (session.socket && session.status === "conectado") return session.socket;
     if (this.shuttingDown) throw new HttpError(503, SHUTTING_DOWN_MESSAGE);
+    // Reconectar sozinho derrubaria a outra conexão, e as duas ficariam brigando.
+    if (session.replaced) {
+      throw new HttpError(503, "A sessão do WhatsApp foi aberta em outro lugar. Feche a outra conexão e clique em Reconectar.");
+    }
 
     // A hospedagem encerra o processo ocioso e o primeiro envio é o que o
     // acorda: nesse momento a sessão salva em disco pode nem ter começado a
@@ -985,10 +1005,10 @@ export class BaileysSessionManager {
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     const sessionDir = path.join(this.sessionsDir, session.name);
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-    const version = await fetchWhatsappVersion();
+    const version = await this.fetchVersion();
     if (session.connectionGeneration !== generation) return null;
 
-    const socket = makeWASocket({
+    const socket = this.makeSocket({
       version,
       auth: state,
       printQRInTerminal: false,
@@ -1020,7 +1040,14 @@ export class BaileysSessionManager {
     socket.ev.on("creds.update", () => {
       if (session.socket !== socket) return;
       // Guarda a gravação em andamento para o shutdown esperar por ela.
-      const write = Promise.resolve(saveCreds()).finally(() => session.credsWrites.delete(write));
+      // Uma falha aqui (disco cheio, pasta apagada) não pode encerrar o processo:
+      // ele cuida de todos os aparelhos. A próxima gravação salva tudo de novo.
+      const write = Promise.resolve(saveCreds())
+        .catch((error) => {
+          if (session.socket !== socket) return; // sessão encerrada: nada a salvar
+          console.error(`[whatsapp-api] Falha ao gravar as credenciais da sessão ${session.name}:`, error?.code || errorMessage(error));
+        })
+        .finally(() => session.credsWrites.delete(write));
       session.credsWrites.add(write);
       return write;
     });
@@ -1135,6 +1162,7 @@ export class BaileysSessionManager {
           // apaga credenciais (a sessão ainda é válida — só está sendo usada em
           // dois lugares); o usuário fecha a outra conexão e clica em Reconectar.
           session.status = "erro";
+          session.replaced = true;
           session.lastError =
             "A sessão foi aberta em outro lugar (outra instância do serviço ou WhatsApp Web com este número). Feche a outra conexão e clique em Reconectar. Se você não abriu em lugar nenhum, um processo antigo do serviço pode ter ficado rodando depois de um deploy.";
         } else {
@@ -1189,7 +1217,7 @@ export class BaileysSessionManager {
     const delay = Math.min(30_000, 2_000 * 2 ** (attempt - 1));
     session.reconnectTimer = setTimeout(() => {
       session.reconnectTimer = null;
-      if (session.starting || (session.socket && session.status === "conectado")) return;
+      if (session.starting || session.socket) return;
       const generation = session.connectionGeneration;
       session.starting = this.createSocket(session)
         .catch((error) => {
@@ -1200,7 +1228,7 @@ export class BaileysSessionManager {
         .finally(() => {
           if (session.connectionGeneration !== generation) return;
           session.starting = null;
-          if (session.status === "reconectando") this.scheduleReconnect(session);
+          if (session.status === "reconectando" && !session.socket) this.scheduleReconnect(session);
         });
     }, delay);
   }

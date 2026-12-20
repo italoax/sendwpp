@@ -101,7 +101,7 @@ Todas exigem o token, exceto `/health`. Sem token válido, a resposta é uma **p
 | POST | `/api/messages/send` | `session, number, body` | Texto. Simula "digitando" antes de enviar. |
 | POST | `/api/messages/send/pix` | `session, number, amount, body, pix{key,keyType,merchantName,merchantCity?}` | Cobrança Pix com botão "Copiar código Pix" (ver [6.3](#63-cobrança-pix)). |
 | POST | `/api/messages/send/pix-test` | os mesmos da cobrança Pix | Teste: a mesma cobrança nas variações da mensagem de botões (`botoesHospedado`, `botoesSemQualidade`, `botoesSimples`, `botoesSoQualidade`). Devolve o resultado de cada um. |
-| POST | `/api/messages/send/media` | `session, number, mediaUrl, caption?, type?, fileName?` | Imagem, vídeo, documento ou figurinha. `mediaUrl` pode ser http(s) ou `data:`. |
+| POST | `/api/messages/send/media` | `session, number, mediaUrl, caption?, type?, fileName?` | Imagem, vídeo, áudio ou documento. `mediaUrl` pode ser http(s) ou `data:`. |
 | POST | `/api/messages/send/audio-forward` | `session, number, mediaUrl` | Áudio como mensagem de voz. |
 | POST | `/api/numbers/check` | `session, numbers[]` | Verifica até 100 números de uma vez: quais têm WhatsApp. |
 
@@ -119,6 +119,7 @@ Os campos aceitam nomes alternativos, para clientes antigos: `sessao`/`sessionNa
 | 200 | Enviado e confirmado pelo servidor do WhatsApp (um tique). | — |
 | 202 | Enviado, mas sem confirmação a tempo: **pode ter saído**. | Não |
 | 400 | Dados inválidos. | Não (corrigir) |
+| 413 | Corpo da requisição acima de 8 MB, ou mídia acima do limite. | Não |
 | 422 | Recusado (ex.: número sem WhatsApp). | Não |
 | 429 | Fila cheia ou espera longa demais. **Nada foi enviado.** | Sim |
 | 503 | Serviço reiniciando ou sessão indisponível. **Nada foi enviado.** | Sim |
@@ -136,7 +137,7 @@ Os campos aceitam nomes alternativos, para clientes antigos: `sessao`/`sessionNa
 ### `src/app.js`: rotas HTTP
 | Função | Descrição |
 |---|---|
-| `createApp({ manager, apiToken })` | Monta o Express: corpo até 8 MB, `/health`, token, bloqueio durante encerramento e todas as rotas da seção 4. |
+| `createApp({ manager, apiToken })` | Monta o Express: `/health`, token, corpo até 8 MB (lido só depois do token), bloqueio durante encerramento, todas as rotas da seção 4 e a resposta para requisições malformadas. |
 | `field(body, names)` | Lê um campo aceitando nomes alternativos. |
 | `route(handler)` | Converte erros em resposta JSON com o código certo (`httpStatusOf`). |
 | `sendResult(res, result)` | 200, 202 ou 422 conforme o resultado do envio. |
@@ -153,7 +154,7 @@ Funções soltas:
 | `lookupJid(socket, jid)` / `lookupJids(socket, jids)` | Consulta no WhatsApp se o número existe, testando com e sem o nono dígito. Cache de 24 h para positivos e 1 h para negativos. |
 | `gerarThumbnailPdf(buffer)` | Miniatura da 1ª página de um PDF (mupdf). |
 | `simularDigitacao(socket, jid, texto)` | Mostra "digitando…" por um tempo proporcional ao texto. |
-| `buildMediaPayload(kind, buffer, mimetype, caption, fileName)` | Monta a mensagem de imagem, vídeo, áudio, documento ou figurinha. |
+| `buildMediaPayload(kind, buffer, mimetype, caption, fileName)` | Monta a mensagem de imagem, vídeo, áudio ou documento. Outros tipos saem como imagem. |
 | `rememberMessage(session, id, message)` | Guarda até 1500 mensagens por sessão para responder a pedidos de reenvio do destinatário. |
 | `fetchWhatsappVersion()` | Escolhe a versão do WhatsApp Web (com plano B pela versão do Baileys). |
 
@@ -232,6 +233,7 @@ Classe `BaileysSessionManager`:
 - Se a conexão cai, a reconexão tenta de novo com espera crescente até 30 s.
 - Se o aparelho desvincula pelo celular, o status vira `desconectado` e as credenciais são apagadas.
 - Na hospedagem, o processo pode ser encerrado por ociosidade. A primeira requisição o acorda, e `requireConnectedSocket` espera a sessão salva reconectar antes de enviar.
+- Se a sessão for **aberta em outro lugar** (erro 440), ela não reconecta sozinha, nem num envio: os envios recebem `503` até alguém clicar em Reconectar (`/session/start` ou `/session/restart`) ou o serviço reiniciar.
 
 ### 6.3 Cobrança Pix
 Desde dezembro de 2026, o WhatsApp comum descarta o botão interativo (`native_flow`) vindo de uma conta Business pelo WhatsApp Web: toca a notificação, mas não mostra nada. Com o nome de fluxo `cta_copy`, o servidor recusa (405). O formato que aparece é a **mensagem de botões** com o botão nativo `cta_copy`. Com a marcação de empresa hospedada (`botoesHospedado`, como no Baileys 7.2), quem recebe vê um aviso de serviço da Meta; sem ela (`botoesSimples`, o padrão), o botão aparece sem aviso.
@@ -260,6 +262,7 @@ Tudo em `sessions/<sessão>/` (no `.gitignore`):
 |---|---|
 | `auth.test.mjs` | Token obrigatório, `ALLOW_NO_TOKEN`, cabeçalhos aceitos, 404 genérico. |
 | `api-reliability.test.mjs` | Fila (um envio por vez), códigos 400/422/429/500/503, limite da consulta de números, encerramento sem logout. |
+| `connection-stability.test.mjs` | Uma conexão por sessão, sessão aberta em outro lugar, falha ao gravar credenciais, logout e porta ocupada. |
 | `send-confirmation.test.mjs` | ACK, timeout e recusa. |
 | `pix-br-code.test.mjs` / `pix-payment.test.mjs` | Código Pix, validação de chave e valor, botão e rota. |
 | `pix-button-formats.test.mjs` | Formatos do botão Pix, formato padrão e rota de teste. |

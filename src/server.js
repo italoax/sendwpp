@@ -42,7 +42,13 @@ const app = createApp({
   apiToken,
 });
 
-const server = app.listen(port, () => {
+const server = app.listen(port, (error) => {
+  // No Express 5, a falha ao abrir a porta chega aqui. Seguir em frente criaria
+  // uma segunda instância disputando as mesmas sessões do WhatsApp.
+  if (error) {
+    console.error(`Não foi possível abrir a porta ${port}: ${error.code || error.message}`);
+    process.exit(1);
+  }
   console.log(`Gestor WhatsApp API rodando em http://localhost:${port}`);
   manager.restoreSessions()
     .then((names) => { if (names.length) console.log(`Sessões restauradas no boot: ${names.join(", ")}`); })
@@ -54,6 +60,11 @@ const server = app.listen(port, () => {
 const DRAIN_TIMEOUT_MS = 20_000;
 const FORCE_EXIT_MS = 25_000;
 let shuttingDown = false;
+// Uma falha assíncrona numa sessão não pode derrubar os outros aparelhos. Grava
+// só código e mensagem: o objeto do erro pode carregar dados da sessão.
+process.on("unhandledRejection", (reason) => {
+  console.error("[whatsapp-api] Falha assíncrona não tratada:", reason?.code || "", reason instanceof Error ? reason.message : "");
+});
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
